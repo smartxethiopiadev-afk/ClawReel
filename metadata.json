@@ -1,6 +1,0 @@
-{
-  "name": "OpenClaw 3D Studio",
-  "description": "Configure, generate, and export a complete GitHub Actions, Gemini API, and Google Colab GPU Blender 3D video automation studio.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

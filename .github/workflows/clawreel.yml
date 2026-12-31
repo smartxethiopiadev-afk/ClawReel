@@ -1,0 +1,121 @@
+name: ClawReel Bot (Telegram-Controlled)
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_names:
+        description: "Multiple Gemini Model IDs (comma-separated fallback queue)"
+        required: true
+        type: string
+        default: ""
+      bridge_mode:
+        description: "Colab bridge mode"
+        required: true
+        type: choice
+        default: "hybrid"
+        options:
+          - hybrid
+          - playwright
+          - drive-queue
+      auto_restart:
+        description: "Keep bot alive across 6h GitHub limit until Telegram /stop"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: clawreel-telegram-bot
+  cancel-in-progress: false
+
+jobs:
+  clawreel-runner:
+    runs-on: ubuntu-latest
+    # GitHub Actions hard max is 360 min (6h); 350 leaves buffer for clean exit/relaunch
+    timeout-minutes: 350
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      COLAB_COOKIES_B64: ${{ secrets.COLAB_COOKIES_B64 }}
+      COLAB_NOTEBOOK_URL: ${{ secrets.COLAB_NOTEBOOK_URL }}
+      GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      CLAWREEL_MODEL_NAMES: ${{ github.event.inputs.model_names }}
+      CLAWREEL_BRIDGE_MODE: ${{ github.event.inputs.bridge_mode }}
+      CLAWREEL_AUTO_RESTART: ${{ github.event.inputs.auto_restart }}
+      CLAWREEL_RENDER_ENGINE: "EEVEE"
+      CLAWREEL_ASPECT_RATIO: "9:16"
+      CLAWREEL_FPS: "30"
+      CLAWREEL_DURATION_SEC: "45"
+      CLAWREEL_TTS_ENGINE: "edge-tts"
+      CLAWREEL_WHISPER_MODEL: "small"
+      CLAWREEL_NARRATION_LANG: "Amharic"
+      CLAWREEL_MAX_RETRIES: "3"
+      CLAWREEL_TELEGRAM_LIMIT_MB: "50"
+      CLAWREEL_DRIVE_FOLDER_NAME: "clawreel_jobs"
+      CLAWREEL_NOTEBOOK_NAME: "clawreel_master_render.ipynb"
+      CLAWREEL_POLL_INTERVAL_SEC: "15"
+      CLAWREEL_MAX_RUNTIME_MIN: "340"
+      CLAWREEL_YT_DRAFT: "false"
+
+    steps:
+      - name: Checkout ClawReel Python repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright Chromium for Colab Cookie Bridge
+        if: ${{ github.event.inputs.bridge_mode != 'drive-queue' }}
+        run: playwright install chromium --with-deps
+
+      - name: Decode Colab cookies.json from GitHub Secret
+        if: ${{ env.COLAB_COOKIES_B64 != '' }}
+        run: |
+          echo "$COLAB_COOKIES_B64" | base64 -d > cookies.json
+          echo "cookies.json ready (gitignored)."
+
+      - name: Run ClawReel Telegram Control Bot (stays live until /stop)
+        id: bot
+        run: |
+          set +e
+          python -m clawreel.bot
+          CODE=$?
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+          if [ -f .clawreel_stop ]; then
+            echo "stopped_by_user=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stopped_by_user=false" >> "$GITHUB_OUTPUT"
+          fi
+          exit 0
+
+      - name: Auto-relaunch workflow if not stopped by user
+        if: >
+          always() &&
+          github.event.inputs.auto_restart == 'true' &&
+          steps.bot.outputs.stopped_by_user != 'true' &&
+          steps.bot.outputs.exit_code == '42'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "6h window reached without /stop — relaunching ClawReel..."
+          gh workflow run clawreel.yml \
+            -f model_names="$CLAWREEL_MODEL_NAMES" \
+            -f bridge_mode="$CLAWREEL_BRIDGE_MODE" \
+            -f auto_restart="true"
+
+      - name: Cleanup local secret files
+        if: always()
+        run: rm -f cookies.json .clawreel_stop

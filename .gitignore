@@ -1,8 +1,76 @@
+# ==============================================================================
+# ClawReel — Keep ONLY OpenClaw/ClawReel Python & GitHub Actions files on GitHub
+# Ignore ALL UI/UX guide web app files, sample HTML, secrets, cookies & media.
+# ==============================================================================
+
+# --- Local UI/UX Guide Web App (runs locally here, excluded from GitHub) ---
+src/
+index.html
+package.json
+package-lock.json
+tsconfig.json
+vite.config.ts
+server.ts
+metadata.json
+.env.example
+
+# --- Node / Build Artifacts ---
 node_modules/
 build/
 dist/
 coverage/
 .DS_Store
+
+# --- Sample HTML / Debug Previews ---
+*.html
+*.htm
+sample*.html
+preview*.html
+
+# --- Secrets & Colab Cookies (store in GitHub Actions Secrets ONLY) ---
+.env
+.env.*
+cookies.json
+*.cookies.json
+bridge/cookies.json
+secrets/
+service_account*.json
+*.pem
+*.key
+
+# --- Python Runtime & Generated Media ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.mp4
+*.mov
+*.mkv
+*.mp3
+*.wav
+*.ass
+*.srt
+*.png
+*.jpg
+*.jpeg
+*.webp
 *.log
-.env*
-!.env.example
+tmp/
+render_output/
+clawreel_state.json
+.clawreel_stop
+
+# --- Explicitly keep OpenClaw / ClawReel files ---
+!.gitignore
+!README.md
+!requirements.txt
+!.github/
+!.github/workflows/
+!.github/workflows/clawreel.yml
+!clawreel/
+!clawreel/*.py
+!colab/
+!colab/clawreel_master_render.ipynb
+!colab/render_engine.py
