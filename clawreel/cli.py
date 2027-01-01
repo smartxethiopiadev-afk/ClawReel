@@ -183,8 +183,8 @@ def env_checklist() -> list[str]:
         f"HF_TOKEN (Hugging Face Thumbnails): {flag('HF_TOKEN')}",
         f"THUMBNAIL_API_KEY: {flag('THUMBNAIL_API_KEY')}",
         f"COLAB_NOTEBOOK_URL: {flag('COLAB_NOTEBOOK_URL')}",
-        f"COLAB_COOKIES_JSON: {flag('COLAB_COOKIES_JSON')} | COLAB_COOKIES_B64: {flag('COLAB_COOKIES_B64')} (cookies.json: {'EXISTS' if Path('cookies.json').exists() else 'MISSING'})",
-        f"AISTUDIO_COOKIES_JSON: {flag('AISTUDIO_COOKIES_JSON')} | AISTUDIO_COOKIES_B64: {flag('AISTUDIO_COOKIES_B64')}",
+        f"COLAB_COOKIES_JSON: {flag('COLAB_COOKIES_JSON')} (cookies.json: {'EXISTS' if Path('cookies.json').exists() else 'MISSING'})",
+        f"AISTUDIO_COOKIES_JSON: {flag('AISTUDIO_COOKIES_JSON')}",
         f"GOOGLE_DRIVE_FOLDER_ID: {flag('GOOGLE_DRIVE_FOLDER_ID')}",
         f"GOOGLE_SERVICE_ACCOUNT_JSON: {flag('GOOGLE_SERVICE_ACCOUNT_JSON')}",
         f"Bridge Mode: {BRIDGE_MODE}",
@@ -380,8 +380,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         Path("cookies.json").exists()
         or os.environ.get("COLAB_COOKIES_JSON", "").strip()
         or os.environ.get("AISTUDIO_COOKIES_JSON", "").strip()
-        or os.environ.get("COLAB_COOKIES_B64", "").strip()
-        or os.environ.get("AISTUDIO_COOKIES_B64", "").strip()
     )
     if BRIDGE_MODE in ("hybrid", "playwright") or has_colab_creds:
         try:

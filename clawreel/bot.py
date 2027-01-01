@@ -156,7 +156,8 @@ def env_checklist_lines() -> list[str]:
         f"TELEGRAM_CHAT_ID: {chat_state}",
         f"GEMINI_API_KEY: {flag('GEMINI_API_KEY')}",
         f"COLAB_NOTEBOOK_URL: {flag('COLAB_NOTEBOOK_URL')}",
-        f"COLAB_COOKIES_B64: {flag('COLAB_COOKIES_B64')} (cookies.json: {cookies_file})",
+        f"COLAB_COOKIES_JSON: {flag('COLAB_COOKIES_JSON')} (cookies.json: {cookies_file})",
+        f"AISTUDIO_COOKIES_JSON: {flag('AISTUDIO_COOKIES_JSON')}",
         f"GOOGLE_DRIVE_FOLDER_ID: {flag('GOOGLE_DRIVE_FOLDER_ID')}",
         f"GOOGLE_SERVICE_ACCOUNT_JSON: {flag('GOOGLE_SERVICE_ACCOUNT_JSON')}",
         f"Bridge Mode: {BRIDGE_MODE}",
@@ -635,14 +636,9 @@ async def cmd_run(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await safe_reply(update, f"⚠️ <b>Drive enqueue error</b>\n<pre>{esc(format_error(exc, 'drive_enqueue'))}</pre>")
 
     has_colab_creds = bool(
-        os.environ.get("COLAB_NOTEBOOK_URL", "").strip()
-        and (
-            Path("cookies.json").exists()
-            or os.environ.get("COLAB_COOKIES_JSON", "").strip()
-            or os.environ.get("AISTUDIO_COOKIES_JSON", "").strip()
-            or os.environ.get("COLAB_COOKIES_B64", "").strip()
-            or os.environ.get("AISTUDIO_COOKIES_B64", "").strip()
-        )
+        Path("cookies.json").exists()
+        or os.environ.get("COLAB_COOKIES_JSON", "").strip()
+        or os.environ.get("AISTUDIO_COOKIES_JSON", "").strip()
     )
     if BRIDGE_MODE in ("hybrid", "playwright") or has_colab_creds:
         await safe_reply(update, "🚀 <i>Google Colab-ን በ Playwright + cookie እየከፈትኩ ነው...</i>")

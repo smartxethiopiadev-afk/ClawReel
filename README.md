@@ -9,8 +9,9 @@ Add these under **Repo Settings → Secrets and variables → Actions**:
 - `GEMINI_API_KEY` — Official Gemini API key
 - `TELEGRAM_BOT_TOKEN` — From `@BotFather`
 - `TELEGRAM_CHAT_ID` — Your **numeric** Telegram chat ID
-- `COLAB_COOKIES_B64` — Base64 string of your exported Colab `cookies.json` (`base64 -w0 cookies.json`)
-- `COLAB_NOTEBOOK_URL` — URL of `clawreel_master_render.ipynb` on Google Colab
+- `COLAB_COOKIES_JSON` — Raw JSON array exported directly from Cookie-Editor for Google Colab
+- `AISTUDIO_COOKIES_JSON` — Raw JSON array exported directly from Cookie-Editor for Google AI Studio
+- `COLAB_NOTEBOOK_URL` — *(Optional)* URL of `clawreel_master_render.ipynb` on Google Colab (auto-discovered from Drive or GitHub if omitted)
 - `GOOGLE_DRIVE_FOLDER_ID` — Drive folder ID for `clawreel_jobs/`
 - `GOOGLE_SERVICE_ACCOUNT_JSON` — Service Account JSON with Editor access to `clawreel_jobs/`
 

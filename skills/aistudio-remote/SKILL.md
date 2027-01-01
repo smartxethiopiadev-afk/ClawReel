@@ -64,5 +64,5 @@ python -u -m clawreel.cli aistudio-shot
 ```
 
 ## Rules
-- Whenever ANY command fails (`ok: false`, Sign-in redirect, reCAPTCHA, selector miss, console error), **always show the exact error message, URL, console errors, and confirm the live screenshot was sent to Telegram** plus one short Amharic step to fix it (e.g., refreshing `AISTUDIO_COOKIES_B64`).
+- Whenever ANY command fails (`ok: false`, Sign-in redirect, reCAPTCHA, selector miss, console error), **always show the exact error message, URL, console errors, and confirm the live screenshot was sent to Telegram** plus one short Amharic step to fix it (e.g., pasting fresh raw JSON into `AISTUDIO_COOKIES_JSON`). Never ask for Base64 or `_B64` cookies.
 - If `aistudio-voice` falls back to `edge-tts`, tell the user clearly which provider generated the Telegram audio.

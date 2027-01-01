@@ -132,19 +132,11 @@ def _load_raw_cookies(cookies_path: str = "cookies.json") -> object:
         if raw_text:
             return json.loads(raw_text)
 
-    for env_name in ("COLAB_COOKIES_JSON", "AISTUDIO_COOKIES_JSON", "COLAB_COOKIES_B64", "AISTUDIO_COOKIES_B64"):
+    for env_name in ("COLAB_COOKIES_JSON", "AISTUDIO_COOKIES_JSON"):
         raw_env = os.environ.get(env_name, "").strip()
         if not raw_env:
             continue
-        if raw_env.startswith("[") or raw_env.startswith("{"):
-            return json.loads(raw_env)
-
-        import base64
-
-        compact = "".join(raw_env.split())
-        pad = (-len(compact)) % 4
-        decoded = base64.b64decode(compact + ("=" * pad)).decode("utf-8")
-        return json.loads(decoded)
+        return json.loads(raw_env)
 
     raise FileNotFoundError(
         "cookies.json not found — paste raw JSON into COLAB_COOKIES_JSON or AISTUDIO_COOKIES_JSON in GitHub Secrets."

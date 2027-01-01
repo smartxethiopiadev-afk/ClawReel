@@ -3,8 +3,8 @@
 Architecture:
 - OpenClaw API Router ("Brain") prepares prompts & manages conversation logic.
 - This module ("Hands") remotely controls Google AI Studio (`aistudio.google.com`)
-  on GitHub Actions using exported account cookies (`AISTUDIO_COOKIES_B64`,
-  `COLAB_COOKIES_B64`, or `cookies.json`), saving mobile data for Telegram-only users.
+  on GitHub Actions using exported raw JSON account cookies (`AISTUDIO_COOKIES_JSON`,
+  `COLAB_COOKIES_JSON`, or `cookies.json`), saving mobile data for Telegram-only users.
 
 Supported modes:
 - `chat`: Send prompt in the current saved chat URL (or start new chat).
@@ -24,7 +24,6 @@ always sends the exact error + live screenshot straight to Telegram.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
 import subprocess
@@ -54,17 +53,10 @@ def _load_aistudio_cookies(cookies_path: str = "cookies.json") -> list[dict]:
     for env_name in (
         "AISTUDIO_COOKIES_JSON",
         "COLAB_COOKIES_JSON",
-        "AISTUDIO_COOKIES_B64",
-        "COLAB_COOKIES_B64",
     ):
         raw_env = os.environ.get(env_name, "").strip()
         if raw_env:
-            if raw_env.startswith("[") or raw_env.startswith("{"):
-                return normalize_cookies_for_playwright(json.loads(raw_env))
-            compact = "".join(raw_env.split())
-            pad = (-len(compact)) % 4
-            decoded = base64.b64decode(compact + ("=" * pad)).decode("utf-8")
-            return normalize_cookies_for_playwright(json.loads(decoded))
+            return normalize_cookies_for_playwright(json.loads(raw_env))
 
     cookie_file = Path(cookies_path)
     if cookie_file.exists():
