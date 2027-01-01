@@ -1,14 +1,15 @@
-"""ClawReel — 100% Telegram-Controlled GitHub Actions Bot (Pure Python).
+"""ClawReel — Zero-Drive Standalone Telegram Bot (No OpenClaw · AI Studio Cookies as Brain).
 
 Features:
-- Friendly Amharic greeting on startup and /start
-- Clear error reporting in BOTH Telegram and GitHub Actions logs (never silent!)
-- Live diagnostics via /diag and startup secret/token verification
-- Multi-model fallback queue supplied at launch or updated via /set_models
-- Google Colab Playwright cookie bridge (+ Drive Queue backup)
-- Live zero-downtime hot self-update when new file changes are pushed to GitHub
-  (preserves models, pending job, and active state; never drops cookies.json)
-- Runs continuously until the authorized user sends /stop in Telegram
+- Fast startup (zero Node.js / OpenClaw overhead)
+- ZERO Google Drive required: uses GitHub branch `clawreel-queue` via built-in `GITHUB_TOKEN`
+- AI Studio Cookies (`AISTUDIO_COOKIES_JSON` / `COLAB_COOKIES_JSON`) act as the
+  primary Brain for Chat, 3D Video scripts, YouTube analysis, and Voice Gen
+  (API keys are optional backup only when cookies fail or expire)
+- Zero-API smart routing: 12 persistent mobile buttons + commands + Amharic/English
+  keyword rules + automatic YouTube link detection
+- Google Colab auto-open via Playwright + clickable `🚀 Open Colab Notebook` inline button
+- Live zero-downtime hot self-update from GitHub until /stop
 """
 
 from __future__ import annotations
@@ -18,22 +19,32 @@ import html
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
 import traceback
 from pathlib import Path
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Conflict, Forbidden, InvalidToken, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from clawreel.colab_cookie_bridge import open_colab_with_cookies
-from clawreel.director import QUALITY_PRESETS, generate_package, list_live_api_models
+from clawreel.aistudio_bridge import run_aistudio_action
+from clawreel.colab_cookie_bridge import open_colab_with_cookies, resolve_colab_notebook_url
+from clawreel.director import (
+    QUALITY_PRESETS,
+    generate_package,
+    generate_package_via_aistudio,
+    list_live_api_models,
+)
 from clawreel.drive_queue import DriveQueue
-from clawreel.model_router import ModelRouter
-from clawreel.telegram_ui import MAIN_KEYBOARD
+from clawreel.github_queue import GitHubQueue, is_github_queue_configured
+from clawreel.model_router import ModelRouter, get_gemini_api_keys
+from clawreel.telegram_ui import BOT_MENU_COMMANDS, MAIN_KEYBOARD
+from clawreel.thumbnail_gen import generate_thumbnail
+from clawreel.youtube_clipper import analyze_youtube_podcast
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,7 +52,6 @@ logging.basicConfig(
     stream=sys.stdout,
     force=True,
 )
-# Reduce noisy HTTP polling logs while keeping warnings/errors visible
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("clawreel.bot")
@@ -51,12 +61,12 @@ STATE_FILE = Path("clawreel_state.json")
 
 AUTHORIZED_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 BRIDGE_MODE = os.environ.get("CLAWREEL_BRIDGE_MODE", "hybrid")
+QUEUE_MODE = os.environ.get("CLAWREEL_QUEUE_MODE", "github").strip().lower()
 MAX_RUNTIME_SEC = int(os.environ.get("CLAWREEL_MAX_RUNTIME_MIN", "340")) * 60
 UPDATE_CHECK_SEC = max(15, int(os.environ.get("CLAWREEL_UPDATE_CHECK_SEC", "30")))
 AUTO_UPDATE_ENABLED = os.environ.get("CLAWREEL_AUTO_UPDATE", "true").lower() == "true"
 GIT_BRANCH = os.environ.get("CLAWREEL_GIT_BRANCH", "").strip()
 
-# Preserve total GitHub Action start time across in-place hot reloads
 _env_start = os.environ.get("CLAWREEL_ACTION_START_EPOCH", "").strip()
 ACTION_START_EPOCH = float(_env_start) if _env_start.isdigit() else time.time()
 
@@ -64,9 +74,13 @@ RELOAD_EXIT_CODE = 75
 HANDOFF_EXIT_CODE = 42
 FATAL_CONFIG_EXIT_CODE = 78
 
+YOUTUBE_URL_RE = re.compile(r"https?://(?:www\.|m\.)?(?:youtube\.com/\S+|youtu\.be/\S+)", re.IGNORECASE)
+
 router = ModelRouter()
 pending_package: dict | None = None
 last_job_id: str | None = None
+last_aistudio_url: str = ""
+pending_action: str = ""
 reloaded_info: dict | None = None
 last_bad_sha: str | None = None
 last_error: str = ""
@@ -76,6 +90,14 @@ if quality_preset not in QUALITY_PRESETS:
     quality_preset = "fast-real"
 stop_event = asyncio.Event()
 exit_code = 0
+
+
+def _get_queue():
+    if QUEUE_MODE == "drive":
+        return DriveQueue(), "Google Drive"
+    if is_github_queue_configured():
+        return GitHubQueue(), "GitHub Zero-Drive (clawreel-queue)"
+    return DriveQueue(), "Google Drive"
 
 
 def esc(value: object) -> str:
@@ -105,12 +127,7 @@ def format_error(exc: BaseException, context: str = "") -> str:
 
 
 def run_cmd(args: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
 
 
 def current_commit_short() -> str:
@@ -141,6 +158,14 @@ def detect_git_branch() -> str:
     return "main"
 
 
+def has_cookie_creds() -> bool:
+    return bool(
+        Path("cookies.json").exists()
+        or os.environ.get("AISTUDIO_COOKIES_JSON", "").strip()
+        or os.environ.get("COLAB_COOKIES_JSON", "").strip()
+    )
+
+
 def env_checklist_lines() -> list[str]:
     def flag(name: str) -> str:
         return "SET" if os.environ.get(name, "").strip() else "MISSING"
@@ -151,26 +176,31 @@ def env_checklist_lines() -> list[str]:
         chat_state = "SET (numeric)" if cleaned.isdigit() else "INVALID (ቁጥር ብቻ መሆን አለበት)"
 
     cookies_file = "EXISTS" if Path("cookies.json").exists() else "MISSING"
+    q_state = (
+        "GitHub Zero-Drive (clawreel-queue) ✅"
+        if (QUEUE_MODE != "drive" and is_github_queue_configured())
+        else f"{QUEUE_MODE} (fallback Drive)"
+    )
     return [
         f"TELEGRAM_BOT_TOKEN: {flag('TELEGRAM_BOT_TOKEN')}",
         f"TELEGRAM_CHAT_ID: {chat_state}",
-        f"GEMINI_API_KEY: {flag('GEMINI_API_KEY')}",
-        f"COLAB_NOTEBOOK_URL: {flag('COLAB_NOTEBOOK_URL')}",
+        f"Queue Mode: {q_state}",
+        f"AISTUDIO_COOKIES_JSON (Brain): {flag('AISTUDIO_COOKIES_JSON')}",
         f"COLAB_COOKIES_JSON: {flag('COLAB_COOKIES_JSON')} (cookies.json: {cookies_file})",
-        f"AISTUDIO_COOKIES_JSON: {flag('AISTUDIO_COOKIES_JSON')}",
-        f"GOOGLE_DRIVE_FOLDER_ID: {flag('GOOGLE_DRIVE_FOLDER_ID')}",
-        f"GOOGLE_SERVICE_ACCOUNT_JSON: {flag('GOOGLE_SERVICE_ACCOUNT_JSON')}",
-        f"Bridge Mode: {BRIDGE_MODE}",
+        f"COLAB_NOTEBOOK_URL: {flag('COLAB_NOTEBOOK_URL')} (optional — auto GitHub URL)",
+        f"GEMINI_API_KEYS (Backup): {len(get_gemini_api_keys())} key(s)",
+        f"HF_TOKEN (Thumbnails): {flag('HF_TOKEN')} | THUMBNAIL_API_KEY: {flag('THUMBNAIL_API_KEY')}",
+        f"Runtime: Direct Python (No OpenClaw) | Bridge: {BRIDGE_MODE}",
         f"Models ({len(router.models)}): {', '.join(router.models) or 'EMPTY'}",
     ]
 
 
 def log_startup_diagnostics() -> None:
-    log.info("=== ClawReel Startup Diagnostics ===")
+    log.info("=== ClawReel Zero-Drive Startup Diagnostics ===")
     log.info("Commit: %s | Branch: %s | Auto-Update: %s (%ss)", current_commit_short(), detect_git_branch(), AUTO_UPDATE_ENABLED, UPDATE_CHECK_SEC)
     for line in env_checklist_lines():
         log.info("  %s", line)
-    log.info("====================================")
+    log.info("===============================================")
 
 
 def uptime_text() -> str:
@@ -182,7 +212,6 @@ def uptime_text() -> str:
 
 async def safe_reply(update: Update | None, text: str, html_mode: bool = True) -> None:
     if not update or not update.effective_message:
-        log.warning("safe_reply called without effective_message; text=%s", text[:200])
         return
     chunks = [text[i : i + 3900] for i in range(0, max(1, len(text)), 3900)]
     for chunk in chunks:
@@ -196,16 +225,13 @@ async def safe_reply(update: Update | None, text: str, html_mode: bool = True) -
             if html_mode:
                 log.warning("HTML reply rejected (%s) — retrying as plain text.", exc)
                 try:
-                    await update.effective_message.reply_text(
-                        chunk,
-                        disable_web_page_preview=True,
-                    )
+                    await update.effective_message.reply_text(chunk, disable_web_page_preview=True)
                 except TelegramError as exc2:
-                    log.error("Plain reply also failed: %s: %s", type(exc2).__name__, exc2)
+                    log.error("Plain reply failed: %s", exc2)
             else:
-                log.error("Failed to send Telegram reply: %s: %s", type(exc).__name__, exc)
+                log.error("Reply failed: %s", exc)
         except TelegramError as exc:
-            log.error("Failed to send Telegram reply: %s: %s", type(exc).__name__, exc)
+            log.error("Reply failed: %s", exc)
 
 
 async def send_admin_message(app: Application, text: str, html_mode: bool = True) -> bool:
@@ -225,29 +251,15 @@ async def send_admin_message(app: Application, text: str, html_mode: bool = True
             )
         except Forbidden as exc:
             ok = False
-            log.error(
-                "STARTUP MESSAGE BLOCKED (%s). Fix: Telegram ላይ @%s ን ከፍተህ START ተጫን! Detail: %s",
-                type(exc).__name__,
-                bot_username or "your_bot",
-                exc,
-            )
-        except BadRequest as exc:
+            log.error("STARTUP MESSAGE BLOCKED (%s). Open @%s and press START.", type(exc).__name__, bot_username or "your_bot")
+        except BadRequest:
             if html_mode:
                 try:
-                    await app.bot.send_message(
-                        chat_id=AUTHORIZED_CHAT_ID,
-                        text=chunk,
-                        disable_web_page_preview=True,
-                    )
+                    await app.bot.send_message(chat_id=AUTHORIZED_CHAT_ID, text=chunk, disable_web_page_preview=True)
                     continue
                 except TelegramError:
                     pass
             ok = False
-            log.error(
-                "STARTUP MESSAGE FAILED (%s). Fix: TELEGRAM_CHAT_ID secret ትክክለኛ ቁጥር መሆኑን አረጋግጥ (እና bot-ኡን START በለው)! Detail: %s",
-                type(exc).__name__,
-                exc,
-            )
         except TelegramError as exc:
             ok = False
             log.error("STARTUP MESSAGE ERROR (%s): %s", type(exc).__name__, exc)
@@ -259,23 +271,13 @@ async def check_auth(update: Update) -> bool:
     chat_id = str(chat.id) if chat else "unknown"
     text = (update.effective_message.text or "") if update.effective_message else ""
     log.info("Incoming update from chat_id=%s text=%r", chat_id, text[:80])
-
-    if not AUTHORIZED_CHAT_ID:
+    if not AUTHORIZED_CHAT_ID or (chat and chat_id == AUTHORIZED_CHAT_ID):
         return True
-    if chat and chat_id == AUTHORIZED_CHAT_ID:
-        return True
-
-    log.warning(
-        "UNAUTHORIZED chat_id=%s (does not match TELEGRAM_CHAT_ID secret). Replying with sender's own chat_id for easy setup.",
-        chat_id,
-    )
     await safe_reply(
         update,
         "⚠️ <b>ያልተመዘገበ Chat ID</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
         f"👤 የአንተ ID: <code>{esc(chat_id)}</code>\n\n"
-        "GitHub → <b>Settings → Secrets → Actions → TELEGRAM_CHAT_ID</b> ላይ "
-        "ይህን ቁጥር አስገብተህ Action-ኡን እንደገና ጀምር።",
+        "GitHub → <b>Settings → Secrets → Actions → TELEGRAM_CHAT_ID</b> ላይ አስገባው።",
     )
     return False
 
@@ -287,18 +289,16 @@ def save_state(reloaded_from: str = "", changed_files: list[str] | None = None) 
         "last_job_id": last_job_id,
         "pending_package": pending_package,
         "quality_preset": quality_preset,
+        "last_aistudio_url": last_aistudio_url,
     }
     if reloaded_from:
         payload["reloaded_from"] = reloaded_from
         payload["changed_files"] = changed_files or []
-    STATE_FILE.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    STATE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def restore_state() -> None:
-    global last_job_id, pending_package, reloaded_info, quality_preset
+    global last_job_id, pending_package, reloaded_info, quality_preset, last_aistudio_url
     if not STATE_FILE.exists():
         return
     try:
@@ -313,6 +313,7 @@ def restore_state() -> None:
             }
         last_job_id = data.get("last_job_id")
         pending_package = data.get("pending_package")
+        last_aistudio_url = str(data.get("last_aistudio_url") or "")
         saved_q = str(data.get("quality_preset", "")).strip().lower()
         if saved_q in QUALITY_PRESETS:
             quality_preset = saved_q
@@ -327,63 +328,75 @@ def restore_state() -> None:
 
 
 def check_and_apply_git_update(force: bool = False) -> dict:
-    """Fetches GitHub origin and safely pulls new commits without killing cookies.json."""
     global last_bad_sha
     if not Path(".git").exists():
         return {"updated": False, "reason": "Not a git repository."}
-
     branch = detect_git_branch()
     old_sha = current_commit_short()
-
     fetch = run_cmd(["git", "fetch", "origin", branch, "--quiet"], timeout=30)
     if fetch.returncode != 0:
         return {"updated": False, "reason": f"git fetch failed: {fetch.stderr.strip()[:160]}"}
-
     remote_res = run_cmd(["git", "rev-parse", "--short", f"origin/{branch}"], timeout=10)
     if remote_res.returncode != 0:
         return {"updated": False, "reason": "Could not resolve remote HEAD."}
-
     new_sha = remote_res.stdout.strip()
-    if not new_sha or new_sha == old_sha:
-        last_bad_sha = None
+    if not new_sha or new_sha == old_sha or (not force and last_bad_sha == new_sha):
+        if new_sha == old_sha:
+            last_bad_sha = None
         return {"updated": False, "sha": old_sha, "branch": branch}
-
-    if not force and last_bad_sha == new_sha:
-        return {"updated": False, "sha": old_sha, "branch": branch}
-
-    diff_res = run_cmd(
-        ["git", "diff", "--name-only", "HEAD", f"origin/{branch}"],
-        timeout=15,
-    )
+    diff_res = run_cmd(["git", "diff", "--name-only", "HEAD", f"origin/{branch}"], timeout=15)
     changed_files = [line.strip() for line in diff_res.stdout.splitlines() if line.strip()]
-
     reset = run_cmd(["git", "reset", "--hard", f"origin/{branch}"], timeout=30)
     if reset.returncode != 0:
         return {"updated": False, "reason": f"git reset failed: {reset.stderr.strip()[:160]}"}
-
     py_files = [f for f in changed_files if f.endswith(".py") and Path(f).exists()]
     if py_files:
         chk = run_cmd([sys.executable, "-m", "py_compile", *py_files], timeout=20)
         if chk.returncode != 0:
             last_bad_sha = new_sha
             run_cmd(["git", "reset", "--hard", old_sha], timeout=20)
-            return {
-                "updated": False,
-                "error": f"Syntax error in new commit ({new_sha}) — rolled back to {old_sha}:\n{chk.stderr.strip()[:350]}",
-            }
-
+            return {"updated": False, "error": f"Syntax error in {new_sha} — rolled back to {old_sha}:\n{chk.stderr.strip()[:350]}"}
     last_bad_sha = None
-
     if "requirements.txt" in changed_files:
         run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], timeout=180)
+    return {"updated": True, "branch": branch, "old_sha": old_sha, "new_sha": new_sha, "changed_files": changed_files}
 
-    return {
-        "updated": True,
-        "branch": branch,
-        "old_sha": old_sha,
-        "new_sha": new_sha,
-        "changed_files": changed_files,
-    }
+
+def format_browser_error_html(title: str, res: dict) -> str:
+    lines = [f"⚠️ <b>{esc(title)}</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    lines.append(f"<pre>{esc(str(res.get('reason', 'Unknown error'))[:1000])}</pre>")
+    cd = res.get("cookieDiag")
+    if isinstance(cd, dict):
+        lines.append(
+            f"🍪 Cookies: <code>{cd.get('loaded', 0)}/{cd.get('total', 0)}</code> loaded"
+            + (f" | rejected: <code>{cd.get('rejectedCount', 0)}</code>" if cd.get("rejectedCount") else "")
+        )
+        missing = cd.get("missingAuthCookies") or []
+        if missing:
+            lines.append(f"❗ Missing: <code>{esc(', '.join(missing[:6]))}</code>")
+    if res.get("url"):
+        lines.append(f"🔗 <code>{esc(str(res['url'])[:200])}</code>")
+    c_errs = res.get("consoleErrors") or []
+    if c_errs:
+        lines.append("<b>Console Errors:</b>\n<pre>" + esc("\n".join(str(e) for e in c_errs[-3:])[:500]) + "</pre>")
+    return "\n".join(lines)
+
+
+async def send_inline_link(update: Update, text_html: str, button_label: str, url: str) -> None:
+    if not update.effective_message or not url:
+        await safe_reply(update, text_html)
+        return
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton(button_label, url=url)]])
+    try:
+        await update.effective_message.reply_text(
+            text_html[:3900],
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=markup,
+        )
+    except TelegramError as exc:
+        log.error("Failed to send inline button message: %s", exc)
+        await safe_reply(update, text_html + f"\n{esc(url)}")
 
 
 async def send_screenshot(update: Update, path: str, caption: str) -> None:
@@ -397,40 +410,66 @@ async def send_screenshot(update: Update, path: str, caption: str) -> None:
     await safe_reply(update, caption)
 
 
+async def send_audio_file(update: Update, path: str, caption: str) -> bool:
+    if path and Path(path).exists() and update.effective_message:
+        try:
+            with open(path, "rb") as aud:
+                await update.effective_message.reply_audio(audio=aud, caption=caption[:1000])
+            return True
+        except TelegramError as exc:
+            log.error("Failed to send audio: %s", exc)
+    return False
+
+
+async def report_colab_result(update: Update, title: str, res: dict) -> None:
+    await send_screenshot(update, res.get("screenshot", ""), res.get("reason", title))
+    if not res.get("ok"):
+        err_html = format_browser_error_html(title, res)
+        nb_url = str(res.get("notebookUrl") or "").strip()
+        if not nb_url:
+            nb_url, _ = resolve_colab_notebook_url(None)
+        if nb_url:
+            await send_inline_link(
+                update,
+                err_html + "\n\n💡 <i>በስልክህ Zero-Drive Colab-ን 1 ጊዜ ለመክፈት ከታች ያለውን button ተጫን!</i>",
+                "🚀 Open Zero-Drive Colab",
+                nb_url,
+            )
+        else:
+            await safe_reply(update, err_html)
+
+
 def build_greeting_text(compact: bool = False) -> str:
     sha = current_commit_short()
     auto_badge = f"ON ({UPDATE_CHECK_SEC}s)" if AUTO_UPDATE_ENABLED else "OFF"
-    models_text = ", ".join(router.models) if router.models else "Empty"
+    cookie_badge = "READY ✅" if has_cookie_creds() else "MISSING ⚠️"
+    queue_badge = "GitHub Zero-Drive ✅" if (QUEUE_MODE != "drive" and is_github_queue_configured()) else "Drive"
     header = (
-        "🎬 <b>ClawReel ዝግጁ ነው!</b>\n"
-        "<i>ሰላም! እንኳን በደህና መጣህ 👋</i>\n"
+        "🎬 <b>ClawReel Zero-Drive ዝግጁ ነው!</b>\n"
+        "<i>ያለ OpenClaw · ያለ Google Drive · AI Studio Cookies እንደ አንጎል 👋</i>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"🤖 <b>Bot</b> · <code>@{esc(bot_username or 'clawreel')}</code>\n"
         f"🏷 <b>Version</b> · <code>{esc(sha)}</code>\n"
-        f"🧠 <b>Model</b> · <code>{esc(router.current_model or 'None')}</code>\n"
-        f"🔀 <b>Queue</b> · <code>{esc(models_text)}</code>\n"
+        f"📤 <b>Queue</b> · <code>{esc(queue_badge)}</code>\n"
+        f"🍪 <b>Cookies (Brain)</b> · <code>{cookie_badge}</code>\n"
+        f"🔑 <b>Backup API Keys</b> · <code>{len(get_gemini_api_keys())}</code>\n"
         f"🎞 <b>Quality</b> · <code>{esc(quality_preset)}</code>\n"
-        f"🌉 <b>Bridge</b> · <code>{esc(BRIDGE_MODE)}</code>\n"
         f"🔄 <b>Auto-Update</b> · <code>{esc(auto_badge)}</code>\n"
         f"⏱ <b>Uptime</b> · <code>{esc(uptime_text())}</code>"
     )
     if compact:
-        return header + "\n━━━━━━━━━━━━━━━━━━━━\n💡 ትእዛዞችን ለማየት /start ን ተጫን ወይም ርዕስ ላክ!"
+        return header + "\n━━━━━━━━━━━━━━━━━━━━\n💡 ከታች ያሉትን <b>Buttons</b> ተጫን ወይም ርዕስ / YouTube link / ጥያቄ ላክ!"
     return (
         header
         + "\n\n📋 <b>ትእዛዞች</b>\n"
-        "  ├ /start — ሰላምታና መመሪያ\n"
-        "  ├ /quality — ፍጥነት እና ጥራት ቀይር\n"
-        "  ├ /diag — Secrets & ስህተት ፍተሻ\n"
-        "  ├ /models — የ fallback ሞዴሎች\n"
-        "  ├ /api_models — ቀጥታ API ሞዴሎች\n"
-        "  ├ /set_models — ሞዴሎችን ቀይር\n"
-        "  ├ /run — Colab ሥራ ጀምር\n"
-        "  ├ /shot — የ Colab screenshot\n"
-        "  ├ /update — GitHub ለውጥ አዘምን\n"
-        "  ├ /status — የ Job ሁኔታ\n"
-        "  └ /stop — Action-ኡን አቁም\n\n"
-        "✨ <i>ወይም የምትፈልገውን የ YouTube ርዕስ በቀጥታ ላክልኝ!</i>"
+        "  ├ /video &lt;ርዕስ&gt; — 3D Video (Zero-Drive → Colab T4)\n"
+        "  ├ /voice &lt;ጽሁፍ&gt; — Voice Generator (Cookie / edge-tts)\n"
+        "  ├ /chat &lt;ጥያቄ&gt; — AI Studio Cookie chat\n"
+        "  ├ /newchat · /reload · /health — Session መቆጣጠሪያ\n"
+        "  ├ /thumb &lt;prompt&gt; — AI Thumbnail\n"
+        "  ├ /clip &lt;youtube_url&gt; — YouTube ትንተና\n"
+        "  ├ /runall · /run · /shot — Colab መቆጣጠሪያ\n"
+        "  └ /quality · /status · /diag · /update · /stop"
     )
 
 
@@ -451,22 +490,17 @@ async def cmd_quality(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await safe_reply(
             update,
             f"✅ <b>Quality Preset ተቀይሯል</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"🎞 <b>Selected</b> · <code>{esc(quality_preset)}</code>\n"
-            f"ℹ️ <code>{esc(QUALITY_PRESETS[quality_preset]['desc'])}</code>",
+            f"🎞 <code>{esc(quality_preset)}</code> — {esc(QUALITY_PRESETS[quality_preset]['desc'])}",
         )
         return
-
     lines = "\n".join(
         f"  • <code>{esc(k)}</code>{' ✅' if k == quality_preset else ''} — {esc(v['desc'])}"
         for k, v in QUALITY_PRESETS.items()
     )
     await safe_reply(
         update,
-        "🎞 <b>Render Quality & Speed</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"{lines}\n\n"
-        "💡 ለመቀየር:\n<code>/quality fast-real</code> ወይም <code>/quality ultra-real</code> ወይም <code>/quality turbo</code>",
+        "🎞 <b>Render Quality & Speed</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"{lines}\n\n💡 <code>/quality fast-real</code> | <code>/quality ultra-real</code> | <code>/quality turbo</code>",
     )
 
 
@@ -475,28 +509,21 @@ async def cmd_diag(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     chat_id = update.effective_chat.id if update.effective_chat else "unknown"
     checklist = "\n".join(f"  • <code>{esc(line)}</code>" for line in env_checklist_lines())
-    report = (
-        "🩺 <b>ClawReel Diagnostics</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"🤖 <b>Bot</b> · <code>@{esc(bot_username or 'unknown')}</code>\n"
-        f"👤 <b>Chat ID</b> · <code>{esc(chat_id)}</code>\n"
-        f"🏷 <b>Version</b> · <code>{esc(current_commit_short())}</code> (<code>{esc(detect_git_branch())}</code>)\n"
+    await safe_reply(
+        update,
+        "🩺 <b>ClawReel Zero-Drive Diagnostics</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"🤖 <b>Bot</b> · <code>@{esc(bot_username or 'unknown')}</code> | 👤 <code>{esc(chat_id)}</code>\n"
+        f"🏷 <b>Version</b> · <code>{esc(current_commit_short())}</code> ({esc(detect_git_branch())})\n"
         f"⏱ <b>Uptime</b> · <code>{esc(uptime_text())}</code>\n\n"
         f"🔐 <b>Config Checklist</b>\n{checklist}\n\n"
-        f"🚨 <b>Last Error</b>\n<code>{esc(last_error or 'None ✅')}</code>"
+        f"🚨 <b>Last Error</b> · <code>{esc(last_error or 'None ✅')}</code>",
     )
-    await safe_reply(update, report)
 
 
 async def cmd_models(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
-    await safe_reply(
-        update,
-        "🧠 <b>Model Fallback Queue</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"<pre>{esc(router.status_report())}</pre>",
-    )
+    await safe_reply(update, f"🧠 <b>Backup API Models</b>\n<pre>{esc(router.status_report())}</pre>")
 
 
 async def cmd_api_models(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -505,13 +532,7 @@ async def cmd_api_models(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         models = list_live_api_models()
         lines = "\n".join(f"  • <code>{esc(m)}</code>" for m in models[:45])
-        await safe_reply(
-            update,
-            "🌐 <b>Live Gemini API Models</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"{lines}\n\n"
-            "💡 ለመቀየር:\n<code>/set_models m1, m2, m3</code>",
-        )
+        await safe_reply(update, f"🌐 <b>Live Gemini API Models</b>\n{lines}")
     except Exception as exc:
         await safe_reply(update, f"❌ <b>Failed to list models</b>\n<pre>{esc(format_error(exc, 'api_models'))}</pre>")
 
@@ -519,16 +540,10 @@ async def cmd_api_models(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> Non
 async def cmd_set_models(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
-    raw = " ".join(ctx.args)
     try:
-        updated = router.set_models(raw)
+        updated = router.set_models(" ".join(ctx.args))
         save_state()
-        await safe_reply(
-            update,
-            f"✅ <b>Fallback Queue ተዘምኗል ({len(updated)} models)</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"<pre>{esc(router.status_report())}</pre>",
-        )
+        await safe_reply(update, f"✅ <b>Updated ({len(updated)} models)</b>\n<pre>{esc(router.status_report())}</pre>")
     except Exception as exc:
         await safe_reply(update, f"❌ <b>Model update error</b>\n<pre>{esc(format_error(exc, 'set_models'))}</pre>")
 
@@ -536,10 +551,10 @@ async def cmd_set_models(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
 async def cmd_runall(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
-    await safe_reply(update, "🚀 <i>Google Colab-ን ከፍቼ Run all እየተጫንኩ ነው... (Chromium ከሌለ በራሱ ይጫናል)</i>")
+    await safe_reply(update, "🚀 <i>Zero-Drive Colab-ን በራሴ ፈልጌ Run all እየተጫንኩ ነው...</i>")
     try:
         res = await asyncio.to_thread(open_colab_with_cookies, None, "cookies.json", True, last_job_id or "")
-        await send_screenshot(update, res.get("screenshot", ""), res.get("reason", "Colab Run all"))
+        await report_colab_result(update, "Colab Run all Error", res)
     except Exception as exc:
         await safe_reply(update, f"❌ <b>Colab Run all error</b>\n<pre>{esc(format_error(exc, 'runall'))}</pre>")
 
@@ -550,7 +565,7 @@ async def cmd_shot(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await safe_reply(update, "📸 <i>Google Colab-ን በ cookie ከፍቼ screenshot በማምጣት ላይ ነኝ...</i>")
     try:
         res = await asyncio.to_thread(open_colab_with_cookies, None, "cookies.json", False, "")
-        await send_screenshot(update, res.get("screenshot", ""), res.get("reason", "Screenshot finished"))
+        await report_colab_result(update, "Colab Screenshot Error", res)
     except Exception as exc:
         await safe_reply(update, f"❌ <b>Screenshot error</b>\n<pre>{esc(format_error(exc, 'shot'))}</pre>")
 
@@ -565,28 +580,19 @@ async def cmd_update(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as exc:
         await safe_reply(update, f"❌ <b>Update error</b>\n<pre>{esc(format_error(exc, 'update'))}</pre>")
         return
-
     if res.get("error"):
         await safe_reply(update, f"⚠️ <b>Update Rollback</b>\n<pre>{esc(res['error'])}</pre>")
         return
     if not res.get("updated"):
-        reason = f"\n<i>{esc(res['reason'])}</i>" if res.get("reason") else ""
-        await safe_reply(
-            update,
-            f"✅ ቀድሞውኑ በአዲሱ version (<code>{esc(current_commit_short())}</code>) ላይ ነህ!{reason}",
-        )
+        await safe_reply(update, f"✅ ቀድሞውኑ በአዲሱ version (<code>{esc(current_commit_short())}</code>) ላይ ነህ!")
         return
-
     changed = res.get("changed_files", [])
     save_state(reloaded_from=res["old_sha"], changed_files=changed)
     exit_code = RELOAD_EXIT_CODE
     await safe_reply(
         update,
-        "🔄 <b>አዲስ ለውጥ ተገኘ!</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏷 <code>{esc(res['old_sha'])}</code> → <code>{esc(res['new_sha'])}</code>\n"
-        f"📁 <b>ፋይሎች</b>\n{format_files_html(changed)}\n\n"
-        "⏳ <i>ሳይቋረጥ እራሴን በ 1 ሰከንድ እያዘመንኩ ነው...</i>",
+        f"🔄 <b>አዲስ ለውጥ ተገኘ!</b> <code>{esc(res['old_sha'])}</code> → <code>{esc(res['new_sha'])}</code>\n"
+        f"{format_files_html(changed)}\n⏳ <i>ሳይቋረጥ እየተዘመንኩ ነው...</i>",
     )
     stop_event.set()
 
@@ -597,70 +603,59 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     job_info = "No job dispatched yet."
     if last_job_id:
         try:
-            q = DriveQueue()
+            q, _q_label = _get_queue()
             job_info = json.dumps(q.get_status(last_job_id), indent=2)
         except Exception as exc:
-            job_info = f"Job {last_job_id} — Drive error: {format_error(exc, 'status')}"
+            job_info = f"Job {last_job_id} — Queue error: {format_error(exc, 'status')}"
     await safe_reply(
         update,
-        "📊 <b>ClawReel Status</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏷 <b>Version</b> · <code>{esc(current_commit_short())}</code> (<code>{esc(detect_git_branch())}</code>)\n"
+        "📊 <b>ClawReel Zero-Drive Status</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏷 <b>Version</b> · <code>{esc(current_commit_short())}</code> ({esc(detect_git_branch())})\n"
         f"⏱ <b>Uptime</b> · <code>{esc(uptime_text())}</code>\n"
-        f"🌉 <b>Bridge</b> · <code>{esc(BRIDGE_MODE)}</code>\n"
-        f"🔄 <b>Auto-Update</b> · <code>{'ON' if AUTO_UPDATE_ENABLED else 'OFF'} ({UPDATE_CHECK_SEC}s)</code>\n"
+        f"📤 <b>Queue Mode</b> · <code>{esc(QUEUE_MODE)}</code>\n"
         f"🚨 <b>Last Error</b> · <code>{esc(last_error or 'None')}</code>\n\n"
-        f"🧠 <b>Models</b>\n<pre>{esc(router.status_report())}</pre>\n\n"
         f"🎞 <b>Last Job</b>\n<pre>{esc(job_info)}</pre>",
     )
 
 
-async def cmd_run(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def _dispatch_pending_package(update: Update) -> None:
     global last_job_id
-    if not await check_auth(update):
-        return
     if not pending_package:
-        await safe_reply(update, "ℹ️ ዝግጁ ርዕስ የለም — መጀመሪያ የ YouTube ርዕስ ላክልኝ።")
+        await safe_reply(update, "ℹ️ ዝግጁ ርዕስ የለም — <b>🎬 3D Video</b> button ተጫን ወይም ርዕስ ላክ።")
         return
 
     try:
-        q = DriveQueue()
+        q, q_label = _get_queue()
         last_job_id = q.enqueue(pending_package)
         save_state()
-        await safe_reply(
-            update,
-            f"✅ <b>Job ወደ Google Drive ተልኳል</b>\n"
-            f"🆔 <code>{esc(last_job_id)}</code> → <code>clawreel_jobs/</code>",
+        nb_url, _ = resolve_colab_notebook_url(None)
+        msg = (
+            f"✅ <b>2/2 · ወደ {esc(q_label)} ተልኳል!</b>\n"
+            f"🆔 <code>{esc(last_job_id)}</code>\n"
+            "🖥️ Colab T4 GPU (<b>ያለ Google Drive!</b>) በ 5 ሰከንድ ውስጥ render ይጀምራል።"
         )
+        if nb_url:
+            await send_inline_link(update, msg, "🚀 Open Zero-Drive Colab", nb_url)
+        else:
+            await safe_reply(update, msg)
     except Exception as exc:
-        await safe_reply(update, f"⚠️ <b>Drive enqueue error</b>\n<pre>{esc(format_error(exc, 'drive_enqueue'))}</pre>")
+        await safe_reply(update, f"⚠️ <b>Queue enqueue error</b>\n<pre>{esc(format_error(exc, 'queue_enqueue'))}</pre>")
 
-    has_colab_creds = bool(
-        Path("cookies.json").exists()
-        or os.environ.get("COLAB_COOKIES_JSON", "").strip()
-        or os.environ.get("AISTUDIO_COOKIES_JSON", "").strip()
-    )
-    if BRIDGE_MODE in ("hybrid", "playwright") or has_colab_creds:
-        await safe_reply(update, "🚀 <i>Google Colab-ን በ Playwright + cookie እየከፈትኩ ነው...</i>")
+    if BRIDGE_MODE in ("hybrid", "playwright") or has_cookie_creds():
         try:
-            res = await asyncio.to_thread(
-                open_colab_with_cookies, None, "cookies.json", True, last_job_id or ""
-            )
-            await send_screenshot(update, res.get("screenshot", ""), res.get("reason", ""))
-            if not res.get("ok"):
-                await safe_reply(
-                    update,
-                    "💡 <b>Drive Queue Backup ዝግጁ ነው</b>\n"
-                    "ስልክህ Chrome ላይ <code>clawreel_master_render.ipynb</code> ን 1 ጊዜ <b>Run all</b> ተጫን።",
-                )
+            res = await asyncio.to_thread(open_colab_with_cookies, None, "cookies.json", True, last_job_id or "")
+            if res.get("ok"):
+                await send_screenshot(update, res.get("screenshot", ""), res.get("reason", "Colab opened"))
+            else:
+                await report_colab_result(update, "Colab Auto-Open Status", res)
         except Exception as exc:
-            await safe_reply(update, f"❌ <b>Playwright error</b>\n<pre>{esc(format_error(exc, 'playwright'))}</pre>")
-    else:
-        await safe_reply(
-            update,
-            "💡 <b>Drive Queue ዝግጁ ነው</b>\n"
-            "<code>clawreel_master_render.ipynb</code> ን 1 ጊዜ <b>Run all</b> ተጫን።",
-        )
+            await safe_reply(update, f"⚠️ <b>Playwright auto-open error</b>\n<pre>{esc(format_error(exc, 'playwright'))}</pre>")
+
+
+async def cmd_run(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await check_auth(update):
+        return
+    await _dispatch_pending_package(update)
 
 
 async def cmd_stop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -671,51 +666,127 @@ async def cmd_stop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     exit_code = 0
     await safe_reply(
         update,
-        "👋 <b>ደህና ሁን!</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "ClawReel GitHub Action በንጽሕና ቆሟል።\n"
-        f"⏱ <b>Total Uptime</b> · <code>{esc(uptime_text())}</code>\n"
-        "🔒 Auto-restart ተዘግቷል።",
+        f"👋 <b>ደህና ሁን!</b> ClawReel ቆሟል። (Total Uptime: <code>{esc(uptime_text())}</code>)",
     )
     stop_event.set()
 
 
-async def handle_topic(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    global pending_package
-    if not await check_auth(update):
-        return
-    if not update.effective_message or not update.effective_message.text:
-        return
-    topic = update.effective_message.text.strip()
-    if not topic:
-        return
+async def _exec_aistudio(update: Update, action: str, label: str, new_chat: bool = False, **kwargs) -> dict:
+    global last_aistudio_url
+    session_url = "" if new_chat else last_aistudio_url
+    res = await asyncio.to_thread(run_aistudio_action, action=action, session_url=session_url, **kwargs)
+    if res.get("sessionUrl"):
+        last_aistudio_url = str(res["sessionUrl"])
+        save_state()
+    if not res.get("ok"):
+        await send_screenshot(update, res.get("screenshot", ""), res.get("reason", label))
+        await safe_reply(update, format_browser_error_html(label, res))
+    return res
 
-    button_dispatch = {
-        "⚡ Colab Run all": cmd_runall,
-        "📊 Status": cmd_status,
-        "📸 Screenshot": cmd_shot,
-        "🩺 Diag": cmd_diag,
-        "🔄 Update": cmd_update,
-        "🛑 Stop": cmd_stop,
-    }
-    if topic in button_dispatch:
-        await button_dispatch[topic](update, _ctx)
+
+async def _run_ai_chat(update: Update, prompt: str, new_chat: bool = False) -> None:
+    prompt = prompt.strip()
+    if not prompt:
+        await safe_reply(update, "💬 ጥያቄህን ወይም ትእዛዝህን ጻፍልኝ!")
         return
-    if topic == "🎬 3D Video":
-        await safe_reply(update, "🎬 <b>የ 3D Animation ርዕስህን ጻፍልኝ</b> (ምሳሌ፡ «ስለ አክሱም ሐውልት ታሪክ»)!")
-        return
-    if topic in ("🆕 AI New Chat", "🔄 AI Reload", "🎙 Voice Gen", "🖼 Thumbnail", "✂️ Podcast Clip"):
-        await safe_reply(
-            update,
-            "ℹ️ ይህ button ሙሉ በሙሉ የሚሰራው በ <b>OpenClaw</b> mode ነው (`agent_runtime: openclaw`)።",
+    await safe_reply(update, "🧠 <i>AI Studio Cookies (Brain) ላይ እየጠየቅኩ ነው...</i>")
+    try:
+        res = await _exec_aistudio(update, "chat", "AI Studio Cookie Chat Error", new_chat=new_chat, prompt=prompt, wait_sec=40)
+        if res.get("ok"):
+            reply_txt = str(res.get("responseText") or "").strip() or res.get("reason", "Done")
+            await safe_reply(update, f"🤖 <b>AI Studio</b>\n━━━━━━━━━━━━━━━━━━━━\n{esc(reply_txt[:3600])}")
+            return
+    except Exception as exc:
+        await safe_reply(update, f"⚠️ <b>AI Studio Cookie Exception</b>\n<pre>{esc(format_error(exc, 'aistudio_chat'))}</pre>")
+
+    try:
+        model_used, data_out = await asyncio.to_thread(
+            router.run_json,
+            f"Answer the user clearly and helpfully (matching their language — Amharic or English). "
+            f'Return JSON with key {{"reply": "<your full answer>"}}.\n\nUser request:\n{prompt}',
         )
+        reply_backup = str(data_out.get("reply") or json.dumps(data_out, ensure_ascii=False)).strip()
+        await safe_reply(update, f"🔁 <b>API Backup ({esc(model_used)})</b>\n━━━━━━━━━━━━━━━━━━━━\n{esc(reply_backup[:3600])}")
+    except Exception as exc2:
+        await safe_reply(update, f"❌ <b>API Backup Failed</b>\n<pre>{esc(format_error(exc2, 'api_chat_backup'))}</pre>")
+
+
+async def _run_voice_gen(update: Update, text: str) -> None:
+    text = text.strip()
+    if not text:
+        await safe_reply(update, "🎙 ድምጽ የሚሆነውን ጽሁፍ ላክልኝ (ምሳሌ፡ <code>/voice ሰላም እንዴት ነህ</code>)!")
+        return
+    await safe_reply(update, "🎙 <i>Voice በAI Studio Cookies (+ edge-tts backup) እያዘጋጀሁ ነው...</i>")
+    try:
+        res = await asyncio.to_thread(run_aistudio_action, action="voice", prompt=text, session_url="", wait_sec=35)
+        audio_path = res.get("audioPath") or res.get("fallbackAudioPath") or ""
+        provider = res.get("provider") or res.get("fallbackProvider") or "voice"
+        if audio_path:
+            sent = await send_audio_file(update, audio_path, f"🎙 {provider}")
+            if sent and not res.get("ok"):
+                await safe_reply(update, f"ℹ️ AI Studio Cookie ባለመገኘቱ <b>{esc(provider)}</b> backup ተጠቅሜያለሁ።")
+            return
+        await send_screenshot(update, res.get("screenshot", ""), res.get("reason", "Voice error"))
+        await safe_reply(update, format_browser_error_html("Voice Generator Error", res))
+    except Exception as exc:
+        await safe_reply(update, f"❌ <b>Voice error</b>\n<pre>{esc(format_error(exc, 'voice'))}</pre>")
+
+
+async def _run_thumbnail_gen(update: Update, prompt: str) -> None:
+    prompt = prompt.strip()
+    if not prompt:
+        await safe_reply(update, "🖼 የThumbnail መግለጫ ጻፍልኝ!")
+        return
+    await safe_reply(update, "🖼 <i>AI Thumbnail እየሰራሁ ነው (HF FLUX / Imagen / Free)...</i>")
+    try:
+        res = await asyncio.to_thread(generate_thumbnail, prompt=prompt, aspect_ratio="16:9")
+        if res.get("ok") and res.get("path"):
+            await send_screenshot(update, res["path"], f"🖼 AI Thumbnail ({res.get('provider')} / {res.get('model')}) · {res.get('sizeKb')} KB")
+            return
+        await safe_reply(update, f"⚠️ <b>Thumbnail AI Error</b>\n<pre>{esc(str(res.get('error', 'Failed'))[:1200])}</pre>")
+    except Exception as exc:
+        await safe_reply(update, f"❌ <b>Thumbnail error</b>\n<pre>{esc(format_error(exc, 'thumbnail'))}</pre>")
+
+
+async def _run_youtube_clip(update: Update, url: str, custom_prompt: str = "") -> None:
+    m = YOUTUBE_URL_RE.search(url or "")
+    yt_url = m.group(0) if m else ""
+    if not yt_url:
+        await safe_reply(update, "✂️ ትክክለኛ የ YouTube link ላክልኝ!")
+        return
+    prompt = (
+        custom_prompt.strip()
+        or "Analyze this YouTube video clearly in Amharic: summary, key lessons, and 3 best viral clip moments with timestamps."
+    )
+    await safe_reply(update, "✂️ <i>YouTube ሊንኩን በ AI Studio Cookies እየተነተንኩ ነው...</i>")
+    try:
+        res = await _exec_aistudio(update, "video", "AI Studio Video Analysis Error", new_chat=True, prompt=prompt, youtube_url=yt_url, wait_sec=45)
+        if res.get("ok"):
+            reply_txt = str(res.get("responseText") or "").strip() or res.get("reason", "Done")
+            await send_screenshot(update, res.get("screenshot", ""), "✂️ AI Studio Video Analysis")
+            await safe_reply(update, f"🎬 <b>YouTube ትንተና (Cookie)</b>\n━━━━━━━━━━━━━━━━━━━━\n{esc(reply_txt[:3600])}")
+            return
+    except Exception as exc:
+        await safe_reply(update, f"⚠️ <b>Cookie Video Exception</b>\n<pre>{esc(format_error(exc, 'aistudio_video'))}</pre>")
+
+    try:
+        data = await asyncio.to_thread(analyze_youtube_podcast, yt_url, router, "", "", None, 3, "Amharic", custom_prompt)
+        await safe_reply(update, f"🔁 <b>YouTube ትንተና (API Backup)</b>\n<pre>{esc(json.dumps(data, ensure_ascii=False, indent=2)[:3500])}</pre>")
+    except Exception as exc2:
+        await safe_reply(update, f"❌ <b>YouTube Analysis Failed</b>\n<pre>{esc(format_error(exc2, 'clip_backup'))}</pre>")
+
+
+async def _run_3d_video_pipeline(update: Update, topic: str, auto_dispatch: bool = True) -> None:
+    global pending_package
+    topic = topic.strip()
+    if not topic:
+        await safe_reply(update, "🎬 <b>የ 3D Animation ርዕስህን ጻፍልኝ</b> (ምሳሌ፡ «ስለ አክሱም ሐውልት ታሪክ»)!")
         return
 
     await safe_reply(
         update,
-        "⚙️ <b>Production Package በማዘጋጀት ላይ ነኝ...</b>\n"
-        f"🧠 Model · <code>{esc(router.current_model or 'none')}</code>\n"
-        "<i>Script + Blender bpy + Edit Plan</i>",
+        "⚙️ <b>1/2 · 3D Script & Blender 4.2 ኮድ በማዘጋጀት ላይ...</b>\n"
+        "🧠 <i>Primary Brain: AI Studio Cookies (Zero-Drive → Colab T4 GPU)</i>",
     )
     fallback_notes: list[str] = []
 
@@ -723,38 +794,228 @@ async def handle_topic(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         fallback_notes.append(f"Rotated: {failed} → {nxt} ({err[:80]})")
 
     try:
-        pkg = await asyncio.to_thread(
-            generate_package, topic, router, on_fallback, quality_preset
+        pkg, ais_res = await asyncio.to_thread(
+            generate_package_via_aistudio, topic, router, quality_preset, on_fallback, False
         )
-        pending_package = pkg
-        save_state()
-        note_block = (
-            "🔀 <b>Model Fallback</b>\n"
-            + "\n".join(f"  • <code>{esc(n)}</code>" for n in fallback_notes)
-            + "\n\n"
-            if fallback_notes
-            else ""
-        )
-        ep = pkg.get("editPlan", {})
+        await send_screenshot(update, ais_res.get("screenshot", ""), "🍪 AI Studio Cookie built 3D package!")
+    except Exception as ais_exc:
+        fallback_notes.append(f"AI Studio cookie skipped ({str(ais_exc)[:110]}) → API Backup")
         await safe_reply(
             update,
-            note_block
-            + "✅ <b>Video Package ዝግጁ ነው!</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"🎬 <b>{esc(pkg.get('title', topic))}</b>\n"
-            f"🧠 <b>Model</b> · <code>{esc(pkg.get('modelUsed', 'unknown'))}</code>\n"
-            f"🎞 <b>Scenes</b> · <code>{len(pkg.get('scenes', []))}</code>\n"
-            f"⏳ <b>Est. Render</b> · <code>{esc(pkg.get('estimatedRenderMinutes', '?'))} min</code>\n"
-            f"📐 <b>Output</b> · <code>{esc(ep.get('resolution', '1080x1920'))} @ {esc(ep.get('fps', 30))}fps ({esc(ep.get('aspectRatio', '9:16'))})</code>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "🚀 <b>ለመጀመር</b> /run <b>ብለህ ላክ!</b>",
+            "⚠️ <b>AI Studio Cookie Fallback</b>\n"
+            f"<pre>{esc(str(ais_exc)[:600])}</pre>\n"
+            "<i>ወደ API Backup ቀይሬ 3D package እያዘጋጀሁ ነው...</i>",
         )
+        try:
+            pkg = await asyncio.to_thread(generate_package, topic, router, on_fallback, quality_preset)
+        except Exception as exc:
+            await safe_reply(
+                update,
+                "❌ <b>3D Generation failed (Cookies + API)</b>\n"
+                f"<pre>{esc(format_error(exc, 'generate_package'))}</pre>",
+            )
+            return
+
+    pending_package = pkg
+    save_state()
+    note_block = (
+        "🔀 <b>Fallback</b>\n" + "\n".join(f"  • <code>{esc(n)}</code>" for n in fallback_notes) + "\n\n"
+        if fallback_notes
+        else ""
+    )
+    ep = pkg.get("editPlan", {})
+    await safe_reply(
+        update,
+        note_block
+        + "✅ <b>Video Package ዝግጁ ነው!</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎬 <b>{esc(pkg.get('title', topic))}</b>\n"
+        f"🧠 <b>Brain</b> · <code>{esc(pkg.get('modelUsed', 'unknown'))}</code>\n"
+        f"🎞 <b>Scenes</b> · <code>{len(pkg.get('scenes', []))}</code> | <code>{esc(quality_preset)}</code>\n"
+        f"📐 <b>Output</b> · <code>{esc(ep.get('resolution', '1080x1920'))} @ {esc(ep.get('fps', 24))}fps</code>",
+    )
+    if auto_dispatch:
+        await _dispatch_pending_package(update)
+
+
+async def cmd_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if await check_auth(update):
+        await _run_3d_video_pipeline(update, " ".join(ctx.args), auto_dispatch=True)
+
+
+async def cmd_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if await check_auth(update):
+        await _run_voice_gen(update, " ".join(ctx.args))
+
+
+async def cmd_chat(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if await check_auth(update):
+        await _run_ai_chat(update, " ".join(ctx.args), new_chat=False)
+
+
+async def cmd_newchat(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await check_auth(update):
+        return
+    await safe_reply(update, "🆕 <i>አዲስ AI Studio chat እየከፈትኩ ነው...</i>")
+    try:
+        res = await _exec_aistudio(update, "new_chat", "AI Studio New Chat Error", new_chat=True)
+        if res.get("ok"):
+            await send_screenshot(update, res.get("screenshot", ""), "🆕 Fresh AI Studio chat ready!")
     except Exception as exc:
-        await safe_reply(
-            update,
-            "❌ <b>Generation failed across all models</b>\n"
-            f"<pre>{esc(format_error(exc, 'generate_package'))}</pre>",
-        )
+        await safe_reply(update, f"❌ <b>New Chat error</b>\n<pre>{esc(format_error(exc, 'newchat'))}</pre>")
+
+
+async def cmd_reload(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await check_auth(update):
+        return
+    await safe_reply(update, "🔄 <i>AI Studio session reload እያደረግኩ ነው...</i>")
+    try:
+        res = await _exec_aistudio(update, "reload", "AI Studio Reload Error", new_chat=False)
+        if res.get("ok"):
+            await send_screenshot(update, res.get("screenshot", ""), res.get("reason", "AI Studio reloaded"))
+    except Exception as exc:
+        await safe_reply(update, f"❌ <b>Reload error</b>\n<pre>{esc(format_error(exc, 'reload'))}</pre>")
+
+
+async def cmd_health(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await check_auth(update):
+        return
+    await safe_reply(update, "🩺 <i>AI Studio cookie login status እየፈተሽኩ ነው...</i>")
+    try:
+        res = await _exec_aistudio(update, "health", "AI Studio Health Error", new_chat=False)
+        if res.get("ok"):
+            await send_screenshot(update, res.get("screenshot", ""), res.get("reason", "Cookie health OK ✅"))
+    except Exception as exc:
+        await safe_reply(update, f"❌ <b>Health check error</b>\n<pre>{esc(format_error(exc, 'health'))}</pre>")
+
+
+async def cmd_thumb(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if await check_auth(update):
+        await _run_thumbnail_gen(update, " ".join(ctx.args))
+
+
+async def cmd_clip(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if await check_auth(update):
+        raw = " ".join(ctx.args)
+        await _run_youtube_clip(update, raw, YOUTUBE_URL_RE.sub("", raw).strip())
+
+
+def _strip_voice_prefix(text: str) -> str:
+    cleaned = re.sub(
+        r"^(?:please\s+)?(?:generate\s+voice|voice\s+generate|voice|tts|speak|ድም[ጽፅ]\s*ፍጠር|ድም[ጽፅ]|አንብብልኝ)\s*[:\-–]?\s*",
+        "",
+        text.strip(),
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s*(?:አርግልኝ|ስጠኝ|ፍጠርልኝ|አንብብልኝ)$", "", cleaned.strip()).strip()
+
+
+def _detect_intent(text: str) -> str:
+    low = text.lower().strip()
+    if YOUTUBE_URL_RE.search(text):
+        return "clip"
+    if any(k in low for k in ("run all", "runall", "colab ክፈት", "open colab")):
+        return "runall"
+    if any(k in low for k in ("new chat", "አዲስ chat", "አዲስ ቻት")):
+        return "newchat"
+    if low in ("reload", "refresh") or "ai reload" in low:
+        return "reload"
+    if any(k in low for k in ("screenshot", "ስክሪንሾት", "shot")):
+        return "shot"
+    if low in ("health", "cookie check", "check cookie"):
+        return "health"
+    if low in ("status", "ሁኔታ"):
+        return "status"
+    if low in ("diag", "ምርመራ"):
+        return "diag"
+    if low in ("update", "አዘምን"):
+        return "update"
+    if low in ("stop", "አቁም"):
+        return "stop"
+    if any(k in low for k in ("voice", "ድምጽ", "ድምፅ", "አንብብልኝ", "tts", "speak")):
+        return "voice"
+    if any(k in low for k in ("thumbnail", "ታምብኔል", "thumb")):
+        return "thumb"
+    if any(k in low for k in ("3d", "animation", "ቪዲዮ", "blender", "ብሌንደር")):
+        return "video"
+    return "chat"
+
+
+async def handle_topic(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    global pending_action
+    if not await check_auth(update):
+        return
+    if not update.effective_message or not update.effective_message.text:
+        return
+    text = update.effective_message.text.strip()
+    if not text:
+        return
+
+    instant_buttons = {
+        "⚡ Colab Run all": cmd_runall,
+        "📊 Status": cmd_status,
+        "🆕 AI New Chat": cmd_newchat,
+        "🔄 AI Reload": cmd_reload,
+        "📸 Screenshot": cmd_shot,
+        "🩺 Health": cmd_health,
+        "🩺 Diag": cmd_diag,
+        "🔄 Update": cmd_update,
+        "🛑 Stop": cmd_stop,
+    }
+    if text in instant_buttons:
+        pending_action = ""
+        await instant_buttons[text](update, ctx)
+        return
+
+    prompt_buttons = {
+        "🎬 3D Video": ("video", "🎬 <b>የ 3D Animation ርዕስህን ጻፍልኝ</b> (ምሳሌ፡ «ስለ አክሱም ሐውልት ታሪክ»)!"),
+        "💬 AI Chat": ("chat", "💬 <b>የፈለከውን ጥያቄ / ትእዛዝ ጻፍልኝ</b> — በAI Studio Cookies (እንደ አንጎል) እመልስልሃለሁ!"),
+        "🎙 Voice Gen": ("voice", "🎙 <b>ድምጽ የሚሆነውን ጽሁፍ ጻፍልኝ</b> (AI Studio Cookie / edge-tts)!"),
+        "🖼 Thumbnail": ("thumb", "🖼 <b>የThumbnail መግለጫ ጻፍልኝ</b>!"),
+        "✂️ Podcast Clip": ("clip", "✂️ <b>የ YouTube link ላክልኝ</b> — በAI Studio Cookies ተንትኜ እሰጥሃለሁ!"),
+    }
+    if text in prompt_buttons:
+        pending_action, msg = prompt_buttons[text]
+        await safe_reply(update, msg)
+        return
+
+    if pending_action:
+        act = pending_action
+        pending_action = ""
+        if act == "video":
+            await _run_3d_video_pipeline(update, text, auto_dispatch=True)
+        elif act == "voice":
+            await _run_voice_gen(update, text)
+        elif act == "thumb":
+            await _run_thumbnail_gen(update, text)
+        elif act == "clip":
+            await _run_youtube_clip(update, text, YOUTUBE_URL_RE.sub("", text).strip())
+        else:
+            await _run_ai_chat(update, text, new_chat=False)
+        return
+
+    intent = _detect_intent(text)
+    if intent == "clip":
+        await _run_youtube_clip(update, text, YOUTUBE_URL_RE.sub("", text).strip())
+    elif intent == "voice":
+        await _run_voice_gen(update, _strip_voice_prefix(text) or text)
+    elif intent == "thumb":
+        await _run_thumbnail_gen(update, text)
+    elif intent == "video":
+        await _run_3d_video_pipeline(update, text, auto_dispatch=True)
+    elif intent in ("runall", "newchat", "reload", "shot", "health", "status", "diag", "update", "stop"):
+        await {
+            "runall": cmd_runall,
+            "newchat": cmd_newchat,
+            "reload": cmd_reload,
+            "shot": cmd_shot,
+            "health": cmd_health,
+            "status": cmd_status,
+            "diag": cmd_diag,
+            "update": cmd_update,
+            "stop": cmd_stop,
+        }[intent](update, ctx)
+    else:
+        await _run_ai_chat(update, text, new_chat=False)
 
 
 async def on_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -762,11 +1023,7 @@ async def on_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) 
     if err is None:
         return
     if isinstance(err, Conflict):
-        msg = (
-            "Conflict: ሌላ ClawReel bot instance በተመሳሳይ TELEGRAM_BOT_TOKEN እየሰራ ነው! "
-            "GitHub Actions → ሌሎች የሚሮጡ workflows ካሉ አቁማቸው።"
-        )
-        log.error(msg)
+        log.error("Conflict: another ClawReel bot instance is polling the same TELEGRAM_BOT_TOKEN!")
         return
     detail = format_error(err, "telegram_error")
     if isinstance(update, Update) and update.effective_message:
@@ -774,7 +1031,6 @@ async def on_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def git_auto_updater(app: Application) -> None:
-    """Checks GitHub continuously and hot-reloads new code without stopping the Action."""
     global exit_code
     if not AUTO_UPDATE_ENABLED:
         return
@@ -787,25 +1043,17 @@ async def git_auto_updater(app: Application) -> None:
         except Exception as exc:
             log.warning("[Auto-Update] Check error: %s", exc)
             continue
-
         if res.get("error"):
-            await send_admin_message(
-                app,
-                f"⚠️ <b>Auto-Update Rollback</b>\n<pre>{esc(res['error'])}</pre>",
-            )
+            await send_admin_message(app, f"⚠️ <b>Auto-Update Rollback</b>\n<pre>{esc(res['error'])}</pre>")
             continue
-
         if res.get("updated"):
             changed = res.get("changed_files", [])
             save_state(reloaded_from=res["old_sha"], changed_files=changed)
             exit_code = RELOAD_EXIT_CODE
             await send_admin_message(
                 app,
-                "🔄 <b>አዲስ ለውጥ GitHub ላይ ተገኝቷል</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"🏷 <code>{esc(res['old_sha'])}</code> → <code>{esc(res['new_sha'])}</code>\n"
-                f"📁 <b>ፋይሎች</b>\n{format_files_html(changed)}\n\n"
-                "⏳ <i>ሳይቋረጥ እራሴን በማዘመን ላይ ነኝ...</i>",
+                f"🔄 <b>አዲስ ለውጥ ተገኝቷል</b> <code>{esc(res['old_sha'])}</code> → <code>{esc(res['new_sha'])}</code>\n"
+                f"{format_files_html(changed)}\n⏳ <i>ሳይቋረጥ እየተዘመንኩ ነው...</i>",
             )
             stop_event.set()
             return
@@ -818,39 +1066,44 @@ async def runtime_watchdog(app: Application) -> None:
         if time.time() - ACTION_START_EPOCH >= MAX_RUNTIME_SEC:
             save_state()
             exit_code = HANDOFF_EXIT_CODE
-            await send_admin_message(
-                app,
-                "⏳ <b>የ 6 ሰዓት GitHub ገደብ ደርሷል</b>\n"
-                "<i>ሳይቋረጥ ወደ አዲስ run እያስተላለፍኩ ነው...</i>",
-            )
+            await send_admin_message(app, "⏳ <b>የ 6 ሰዓት GitHub ገደብ ደርሷል</b> — ወደ አዲስ run እያስተላለፍኩ ነው...")
             stop_event.set()
 
 
 async def main() -> None:
     global bot_username
     log_startup_diagnostics()
-
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
-        log.critical("FATAL: TELEGRAM_BOT_TOKEN is missing from GitHub Actions Secrets!")
+        log.critical("FATAL: TELEGRAM_BOT_TOKEN is missing!")
         sys.exit(FATAL_CONFIG_EXIT_CODE)
 
     restore_state()
-
     app = Application.builder().token(token).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_start))
-    app.add_handler(CommandHandler("quality", cmd_quality))
-    app.add_handler(CommandHandler("diag", cmd_diag))
-    app.add_handler(CommandHandler("models", cmd_models))
-    app.add_handler(CommandHandler("api_models", cmd_api_models))
-    app.add_handler(CommandHandler("set_models", cmd_set_models))
-    app.add_handler(CommandHandler("run", cmd_run))
-    app.add_handler(CommandHandler("runall", cmd_runall))
-    app.add_handler(CommandHandler("shot", cmd_shot))
-    app.add_handler(CommandHandler("update", cmd_update))
-    app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("stop", cmd_stop))
+    for name, handler in (
+        ("start", cmd_start),
+        ("help", cmd_start),
+        ("video", cmd_video),
+        ("voice", cmd_voice),
+        ("chat", cmd_chat),
+        ("newchat", cmd_newchat),
+        ("reload", cmd_reload),
+        ("health", cmd_health),
+        ("thumb", cmd_thumb),
+        ("clip", cmd_clip),
+        ("quality", cmd_quality),
+        ("diag", cmd_diag),
+        ("models", cmd_models),
+        ("api_models", cmd_api_models),
+        ("set_models", cmd_set_models),
+        ("run", cmd_run),
+        ("runall", cmd_runall),
+        ("shot", cmd_shot),
+        ("update", cmd_update),
+        ("status", cmd_status),
+        ("stop", cmd_stop),
+    ):
+        app.add_handler(CommandHandler(name, handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_topic))
     app.add_error_handler(on_telegram_error)
 
@@ -860,65 +1113,35 @@ async def main() -> None:
         bot_username = me.username or ""
         log.info("Telegram token VERIFIED! Connected as @%s (id=%s)", bot_username, me.id)
     except InvalidToken as exc:
-        log.critical(
-            "FATAL: TELEGRAM_BOT_TOKEN is INVALID! Copy a fresh token from @BotFather into GitHub Secrets. Detail: %s",
-            exc,
-        )
+        log.critical("FATAL: TELEGRAM_BOT_TOKEN is INVALID: %s", exc)
         sys.exit(FATAL_CONFIG_EXIT_CODE)
     except Exception as exc:
-        log.critical("FATAL: Could not connect to Telegram API: %s: %s", type(exc).__name__, exc)
+        log.critical("FATAL: Telegram API connection failed: %s", exc)
         sys.exit(1)
 
     try:
-        await app.bot.set_my_commands(
-            [
-                BotCommand("start", "ሰላምታና መመሪያ"),
-                BotCommand("quality", "ፍጥነት እና ጥራት (turbo/fast-real/ultra-real)"),
-                BotCommand("diag", "Secrets & ስህተት ፍተሻ"),
-                BotCommand("models", "የ fallback ሞዴሎች"),
-                BotCommand("api_models", "ቀጥታ API ሞዴሎች"),
-                BotCommand("set_models", "ሞዴሎችን ቀይር"),
-                BotCommand("run", "Colab ሥራ ጀምር"),
-                BotCommand("runall", "Colab ላይ Run all ተጫን"),
-                BotCommand("shot", "የ Colab screenshot"),
-                BotCommand("update", "GitHub ለውጥ አዘምን"),
-                BotCommand("status", "የ Job ሁኔታ"),
-                BotCommand("stop", "Action-ኡን አቁም"),
-            ]
-        )
+        await app.bot.set_my_commands([BotCommand(c["command"], c["description"]) for c in BOT_MENU_COMMANDS])
     except Exception as exc:
-        log.warning("Could not register Telegram Menu commands: %s", exc)
+        log.warning("Could not register menu commands: %s", exc)
 
     await app.start()
-    # Keep pending updates so /start sent while GitHub Actions was booting is NOT dropped
     await app.updater.start_polling(drop_pending_updates=False)
-    log.info("Telegram polling STARTED and listening for messages...")
+    log.info("Telegram polling STARTED (Zero-Drive + AI Studio Cookie Brain)...")
 
     if reloaded_info:
         await send_admin_message(
             app,
-            "✅ <b>ሳይቋረጥ ተዘምኜ ተመልሻለሁ!</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"🏷 <code>{esc(reloaded_info['from'])}</code> → <code>{esc(current_commit_short())}</code>\n"
-            f"📁 <b>የተቀየሩ ፋይሎች</b>\n{format_files_html(reloaded_info.get('files', []))}\n\n"
-            f"🧠 <b>Model</b> · <code>{esc(router.current_model or 'None')}</code>\n"
-            f"⏱ <b>Uptime</b> · <code>{esc(uptime_text())}</code>",
+            f"✅ <b>ሳይቋረጥ ተዘምኜ ተመልሻለሁ!</b> <code>{esc(reloaded_info['from'])}</code> → <code>{esc(current_commit_short())}</code>\n"
+            f"{format_files_html(reloaded_info.get('files', []))}\n⏱ <code>{esc(uptime_text())}</code>",
         )
     else:
-        sent = await send_admin_message(app, build_greeting_text(compact=True))
-        if not sent:
-            log.warning(
-                "Startup greeting could not be delivered proactively. "
-                "Open @%s in Telegram and press START (or send /diag).",
-                bot_username or "your_bot",
-            )
+        await send_admin_message(app, build_greeting_text(compact=True))
 
     watchdog = asyncio.create_task(runtime_watchdog(app))
     updater = asyncio.create_task(git_auto_updater(app))
     await stop_event.wait()
     watchdog.cancel()
     updater.cancel()
-
     await app.updater.stop()
     await app.stop()
     await app.shutdown()

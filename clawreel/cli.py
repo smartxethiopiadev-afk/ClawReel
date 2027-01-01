@@ -26,6 +26,7 @@ from clawreel.director import (
     list_live_api_models,
 )
 from clawreel.drive_queue import DriveQueue
+from clawreel.github_queue import GitHubQueue, is_github_queue_configured
 from clawreel.model_router import ModelRouter, get_gemini_api_keys
 from clawreel.telegram_ui import MAIN_KEYBOARD
 from clawreel.thumbnail_gen import generate_thumbnail
@@ -38,6 +39,15 @@ STATE_FILE = Path("clawreel_state.json")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 BRIDGE_MODE = os.environ.get("CLAWREEL_BRIDGE_MODE", "hybrid")
+QUEUE_MODE = os.environ.get("CLAWREEL_QUEUE_MODE", "github").strip().lower()
+
+
+def _get_queue():
+    if QUEUE_MODE == "drive":
+        return DriveQueue(), "Google Drive"
+    if is_github_queue_configured():
+        return GitHubQueue(), "GitHub Zero-Drive (clawreel-queue)"
+    return DriveQueue(), "Google Drive"
 
 
 def load_state() -> dict:
@@ -355,26 +365,26 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     result: dict = {"ok": False, "title": pkg.get("title"), "bridgeMode": BRIDGE_MODE}
     try:
-        q = DriveQueue()
+        q, q_label = _get_queue()
         job_id = q.enqueue(pkg)
         st["last_job_id"] = job_id
         save_state(st)
         result["jobId"] = job_id
+        result["queue"] = q_label
         result["driveQueued"] = True
-        print(f"Enqueued job {job_id} into Google Drive (clawreel_jobs/).")
+        print(f"Enqueued job {job_id} via {q_label}.")
         send_telegram_text(
-            "📤 <b>2/2 · ወደ Google Colab ተልኳል!</b>\n"
+            "📤 <b>2/2 · ወደ Zero-Drive Queue ተልኳል!</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"🆔 Job · <code>{job_id}</code>\n"
+            f"🆔 Job · <code>{job_id}</code> ({q_label})\n"
             f"🎬 <b>{pkg.get('title', '')}</b>\n"
-            "🖥️ Colab T4 GPU በ 5 ሰከንድ ውስጥ አንብቦ render ይጀምራል።\n"
-            "💡 <i>ሁኔታውን ለማየት «status» ብለህ ጻፍ!</i>"
+            "🖥️ Colab T4 GPU በ 5 ሰከንድ ውስጥ (ያለ Drive!) render ይጀምራል።"
         )
     except Exception as exc:
-        err = record_error(exc, "drive-enqueue")
+        err = record_error(exc, "queue-enqueue")
         result["driveQueued"] = False
         result["driveError"] = err
-        send_telegram_text(f"⚠️ <b>Drive Queue Error</b>\n<pre>{err[:1400]}</pre>")
+        send_telegram_text(f"⚠️ <b>Queue Error</b>\n<pre>{err[:1400]}</pre>")
 
     has_colab_creds = bool(
         Path("cookies.json").exists()
@@ -678,10 +688,10 @@ def cmd_status(_args: argparse.Namespace) -> int:
     job_status: dict | str = "No job dispatched yet."
     if job_id:
         try:
-            q = DriveQueue()
+            q, _q_label = _get_queue()
             job_status = q.get_status(job_id)
         except Exception as exc:
-            job_status = f"Drive status error: {type(exc).__name__}: {exc}"
+            job_status = f"Queue status error: {type(exc).__name__}: {exc}"
 
     start_epoch = float(os.environ.get("CLAWREEL_ACTION_START_EPOCH", time.time()))
     elapsed = max(0, int(time.time() - start_epoch))

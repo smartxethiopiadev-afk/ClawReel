@@ -168,37 +168,37 @@ def generate_package(
 
 def generate_package_via_aistudio(
     topic: str,
-    router: ModelRouter,
+    router: ModelRouter | None = None,
     quality_preset: str | None = None,
     on_fallback: Callable[[str, str, str], None] | None = None,
+    use_api_brain: bool = False,
 ) -> tuple[dict, dict]:
-    """Two-stage flow: API Brain expands/polishes prompt -> AI Studio Cookies generate the 3D JSON package."""
+    """Cookie-first 3D package builder: AI Studio Cookies act as Brain & generator (optional API brief)."""
     from clawreel.aistudio_bridge import run_aistudio_action
     from clawreel.model_router import extract_json_object
 
     preset_name, _cfg, base_prompt = build_production_prompt(topic, quality_preset)
     crafted_prompt = base_prompt
 
-    # Stage 1: API Brain enhances visual direction & pacing for the topic (best-effort)
-    try:
-        brain_model, brain_out = router.run_json(
-            f"Expand this 3D short video topic into concise, vivid English visual scene beats & camera moves "
-            f"for photorealistic Blender 4.2 animation. Topic: {topic}. "
-            'Return JSON with keys: {"visualBrief": "...", "heroObjects": ["..."], "lightingMood": "..."}',
-            on_fallback=on_fallback,
-        )
-        visual_brief = str(brain_out.get("visualBrief") or "").strip()
-        if visual_brief:
-            crafted_prompt += (
-                f"\nCREATIVE BRIEF (prepared by API brain {brain_model}):\n"
-                f"- Visual direction: {visual_brief}\n"
-                f"- Hero objects: {', '.join(str(x) for x in brain_out.get('heroObjects', []))}\n"
-                f"- Lighting mood: {brain_out.get('lightingMood', 'cinematic')}\n"
+    if use_api_brain and router is not None:
+        try:
+            brain_model, brain_out = router.run_json(
+                f"Expand this 3D short video topic into concise, vivid English visual scene beats & camera moves "
+                f"for photorealistic Blender 4.2 animation. Topic: {topic}. "
+                'Return JSON with keys: {"visualBrief": "...", "heroObjects": ["..."], "lightingMood": "..."}',
+                on_fallback=on_fallback,
             )
-    except Exception:
-        pass
+            visual_brief = str(brain_out.get("visualBrief") or "").strip()
+            if visual_brief:
+                crafted_prompt += (
+                    f"\nCREATIVE BRIEF (prepared by API brain {brain_model}):\n"
+                    f"- Visual direction: {visual_brief}\n"
+                    f"- Hero objects: {', '.join(str(x) for x in brain_out.get('heroObjects', []))}\n"
+                    f"- Lighting mood: {brain_out.get('lightingMood', 'cinematic')}\n"
+                )
+        except Exception:
+            pass
 
-    # Stage 2: Execute crafted prompt inside Google AI Studio via account cookies
     ais_res = run_aistudio_action(
         action="chat",
         prompt=crafted_prompt,

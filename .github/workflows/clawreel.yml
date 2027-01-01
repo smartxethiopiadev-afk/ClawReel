@@ -1,15 +1,15 @@
-name: ClawReel OpenClaw (Telegram-Controlled)
+name: ClawReel Zero-Drive (Telegram + AI Studio Cookies + Colab)
 
 on:
   workflow_dispatch:
     inputs:
       model_names:
-        description: "Multiple Gemini Model IDs (comma-separated fallback queue)"
+        description: "Backup API Model IDs (comma-separated, used only if cookies fail)"
         required: true
         type: string
         default: "gemini-2.5-flash, gemini-2.5-flash-lite, gemini-2.5-pro"
       bridge_mode:
-        description: "Colab bridge mode (hybrid = Drive Queue + Playwright auto Run all)"
+        description: "Colab bridge mode (hybrid = Zero-Drive Queue + Playwright auto Run all)"
         required: true
         type: choice
         default: "hybrid"
@@ -27,15 +27,15 @@ on:
           - ultra-real
           - turbo
       agent_runtime:
-        description: "Agent runtime (openclaw runs Telegram + video skill)"
+        description: "Runtime (python-fallback = direct Telegram bot + AI Studio Cookie Brain, no OpenClaw needed)"
         required: true
         type: choice
-        default: "openclaw"
+        default: "python-fallback"
         options:
-          - openclaw
           - python-fallback
+          - openclaw
       auto_restart:
-        description: "Keep OpenClaw alive across 6h GitHub limit until Telegram /stop"
+        description: "Keep bot alive across 6h GitHub limit until Telegram /stop"
         required: false
         type: boolean
         default: true
@@ -46,7 +46,7 @@ on:
         default: true
 
 permissions:
-  contents: read
+  contents: write
   actions: write
   models: read
 
@@ -88,6 +88,8 @@ jobs:
       CLAWREEL_AUTO_UPDATE: ${{ github.event.inputs.auto_update }}
       CLAWREEL_UPDATE_CHECK_SEC: "20"
       CLAWREEL_GIT_BRANCH: ${{ github.ref_name }}
+      CLAWREEL_QUEUE_MODE: "github"
+      CLAWREEL_QUEUE_BRANCH: "clawreel-queue"
       CLAWREEL_RENDER_ENGINE: "EEVEE"
       CLAWREEL_ASPECT_RATIO: "9:16"
       CLAWREEL_FPS: "24"
@@ -143,7 +145,7 @@ jobs:
         run: |
           python -c "import json, os; raw = next((os.environ.get(k, '').strip() for k in ('COLAB_COOKIES_JSON', 'AISTUDIO_COOKIES_JSON') if os.environ.get(k, '').strip()), ''); data = json.loads(raw); open('cookies.json', 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False)); print(f'cookies.json ready ({len(data) if isinstance(data, list) else \"obj\"} entries, gitignored).')"
 
-      - name: Run OpenClaw + ClawReel with zero-downtime hot auto-update loop
+      - name: Run ClawReel Bot (Zero-Drive + AI Studio Cookie Brain)
         id: bot
         run: |
           set +e
@@ -215,7 +217,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "6h window reached without stop — relaunching OpenClaw + ClawReel..."
+          echo "6h window reached without stop — relaunching ClawReel Bot..."
           gh workflow run clawreel.yml \
             -f model_names="$CLAWREEL_MODEL_NAMES" \
             -f bridge_mode="$CLAWREEL_BRIDGE_MODE" \

@@ -33,6 +33,7 @@ from pathlib import Path
 
 from clawreel.colab_cookie_bridge import (
     CAPTCHA_SIGNALS,
+    STORAGE_STATE_PATH,
     _launch_chromium,
     add_cookies_safely,
     inspect_google_cookies,
@@ -200,15 +201,18 @@ def _wait_for_run_completion(page: object, wait_sec: int = 30) -> None:
 
 def _open_context(p: object, cookies: list[dict], accept_downloads: bool = True):
     browser = _launch_chromium(p)
-    context = browser.new_context(
-        viewport={"width": 1366, "height": 900},
-        accept_downloads=accept_downloads,
-        user_agent=(
+    ctx_kwargs: dict = {
+        "viewport": {"width": 1366, "height": 900},
+        "accept_downloads": accept_downloads,
+        "user_agent": (
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         ),
-        locale="en-US",
-    )
+        "locale": "en-US",
+    }
+    if STORAGE_STATE_PATH.exists():
+        ctx_kwargs["storage_state"] = str(STORAGE_STATE_PATH)
+    context = browser.new_context(**ctx_kwargs)
     inject_stats = add_cookies_safely(context, cookies)
     cookie_diag = inspect_google_cookies(cookies)
     cookie_diag["loaded"] = inject_stats["loaded"]
@@ -343,6 +347,14 @@ def run_aistudio_action(
             page.on("response", _on_response)
 
         try:
+            # Fast warm-up on google.com origin so rotating/session cookies settle before AI Studio
+            try:
+                page.goto("https://www.google.com/ncr", wait_until="domcontentloaded", timeout=20000)
+                time.sleep(1.2)
+                actions.append("Warmed google.com session")
+            except Exception:
+                pass
+
             page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
             time.sleep(5)
             actions.append(f"Opened {target_url}")
@@ -363,6 +375,12 @@ def run_aistudio_action(
                         blocker["fallbackProvider"] = fb_info
                 browser.close()
                 return blocker
+
+            try:
+                _ctx.storage_state(path=str(STORAGE_STATE_PATH))
+                actions.append("Saved Google session state")
+            except Exception:
+                pass
 
             if act in ("new_chat", "reload", "health", "shot"):
                 page.screenshot(path=screenshot_path, full_page=False)

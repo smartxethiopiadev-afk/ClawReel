@@ -7,23 +7,31 @@ import requests
 MAIN_KEYBOARD: dict = {
     "keyboard": [
         [{"text": "🎬 3D Video"}, {"text": "⚡ Colab Run all"}, {"text": "📊 Status"}],
-        [{"text": "🆕 AI New Chat"}, {"text": "🔄 AI Reload"}, {"text": "📸 Screenshot"}],
+        [{"text": "💬 AI Chat"}, {"text": "🆕 AI New Chat"}, {"text": "🔄 AI Reload"}],
         [{"text": "🎙 Voice Gen"}, {"text": "🖼 Thumbnail"}, {"text": "✂️ Podcast Clip"}],
-        [{"text": "🩺 Diag"}, {"text": "🔄 Update"}, {"text": "🛑 Stop"}],
+        [{"text": "📸 Screenshot"}, {"text": "🩺 Health"}, {"text": "🛑 Stop"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
-    "input_field_placeholder": "ርዕስ / YouTube link ላክ ወይም Button ተጫን...",
+    "input_field_placeholder": "ርዕስ / ጥያቄ / YouTube link ላክ ወይም Button ተጫን...",
 }
 
 BOT_MENU_COMMANDS: list[dict[str, str]] = [
     {"command": "start", "description": "ዋና ገጽ እና buttons"},
-    {"command": "status", "description": "የ Colab job እና uptime ሁኔታ"},
+    {"command": "video", "description": "3D Video (Zero-Drive → Colab T4)"},
+    {"command": "voice", "description": "Voice Generator (Cookie / edge-tts)"},
+    {"command": "chat", "description": "AI Studio Cookie chat (እንደ አንጎል)"},
+    {"command": "newchat", "description": "አዲስ AI Studio chat ጀምር"},
+    {"command": "reload", "description": "AI Studio session reload አርግ"},
+    {"command": "thumb", "description": "AI Thumbnail ፍጠር"},
+    {"command": "clip", "description": "YouTube link ትንተና / Podcast clip"},
     {"command": "runall", "description": "Google Colab ላይ Run all ተጫን"},
-    {"command": "shot", "description": "Colab / AI Studio screenshot"},
+    {"command": "run", "description": "ያለውን 3D package ወደ Colab ላክ"},
+    {"command": "shot", "description": "Colab live screenshot"},
+    {"command": "health", "description": "AI Studio cookie login ፍተሻ"},
+    {"command": "status", "description": "የ Colab job እና uptime ሁኔታ"},
     {"command": "diag", "description": "Secrets / JSON cookies ፍተሻ"},
     {"command": "quality", "description": "turbo / fast-real / ultra-real"},
-    {"command": "models", "description": "የ API ሞዴሎች እና key ብዛት"},
     {"command": "update", "description": "አዲስ GitHub ለውጥ አዘምን"},
     {"command": "stop", "description": "GitHub Action-ኡን አቁም"},
 ]

@@ -1,33 +1,26 @@
-# ClawReel + OpenClaw
+# ClawReel — Zero-Drive 3D Automation (Telegram + AI Studio Cookies + Google Colab T4 GPU)
 
-100% **OpenClaw-powered**, Telegram-controlled 3D YouTube video automation running on **GitHub Actions** + **Google Colab T4 GPU (Playwright Cookie Bridge + Google Drive Queue)**.
+**100% Zero-Drive** — NO `google.colab.drive.mount()`, NO OAuth popups, NO `"Please close this tab / window."`, and NO `mount failed`!
 
-**OpenClaw Gateway** owns the Telegram channel, speaks friendly Amharic, reports exact errors live, and uses the **`clawreel-video` OpenClaw Skill** (`exec` tool → `python -u -m clawreel.cli ...`) to generate scripts/Blender code and trigger Colab/Drive video rendering.
+**OpenClaw-free by default (`python-fallback`)** — AI Studio Cookies act as the primary **Brain**, GitHub branch `clawreel-queue` acts as the **Zero-Drive Queue** (using built-in `GITHUB_TOKEN`), and **Google Colab T4 GPU** renders high-quality **Blender 4.2** 3D videos straight to your **Telegram**.
 
 ## 1. GitHub Actions Secrets
-Add these under **Repo Settings → Secrets and variables → Actions**:
-- `GEMINI_API_KEY` — Official Gemini API key
+Under **Repo Settings → Secrets and variables → Actions**:
 - `TELEGRAM_BOT_TOKEN` — From `@BotFather`
 - `TELEGRAM_CHAT_ID` — Your **numeric** Telegram chat ID
-- `COLAB_COOKIES_JSON` — Raw JSON array exported directly from Cookie-Editor for Google Colab
-- `AISTUDIO_COOKIES_JSON` — Raw JSON array exported directly from Cookie-Editor for Google AI Studio
-- `COLAB_NOTEBOOK_URL` — *(Optional)* URL of `clawreel_master_render.ipynb` on Google Colab (auto-discovered from Drive or GitHub if omitted)
-- `GOOGLE_DRIVE_FOLDER_ID` — Drive folder ID for `clawreel_jobs/`
-- `GOOGLE_SERVICE_ACCOUNT_JSON` — Service Account JSON with Editor access to `clawreel_jobs/`
+- `AISTUDIO_COOKIES_JSON` — Raw JSON array from Cookie-Editor (primary Brain for Chat, 3D Video scripts, Voice, YouTube analysis)
+- `COLAB_COOKIES_JSON` — *(Optional)* Raw JSON array for Colab Playwright auto-open
+- `COLAB_NOTEBOOK_URL` — *(Optional)* Auto-discovered from GitHub if omitted
+- `GEMINI_API_KEYS` / `GEMINI_API_KEY` — *(Optional backup)* Used automatically only if cookies fail
+- `HF_TOKEN` / `THUMBNAIL_API_KEY` — *(Optional)* Separate AI thumbnails (free Pollinations.ai fallback)
+
+*(Google Drive secrets `GOOGLE_DRIVE_FOLDER_ID` and `GOOGLE_SERVICE_ACCOUNT_JSON` are **no longer required**!)*
 
 ## 2. Launch on GitHub Actions
-1. Open **Actions → ClawReel OpenClaw (Telegram-Controlled) → Run workflow**.
-2. Enter comma-separated Gemini model IDs in `model_names`.
-3. Choose `agent_runtime: openclaw` (default) and `bridge_mode: hybrid` (recommended).
-4. Keep `auto_restart: true` and `auto_update: true` so pushes hot-update without stopping.
-5. OpenClaw greets you on Telegram and runs until you tell it to stop.
+1. Open **Actions → ClawReel Bot (Telegram + AI Studio Cookies + Colab) → Run workflow**.
+2. Keep defaults: `agent_runtime: python-fallback`, `bridge_mode: hybrid`, `quality_preset: fast-real`, `auto_restart: true`, `auto_update: true`.
 
-## 3. What You Can Tell OpenClaw on Telegram
-Just talk naturally in Amharic or English:
-- *"ስለ ኢትዮጵያ ታሪክ video ፍጠርና run አርግ"* → runs `clawreel.cli run --topic "..."`
-- *"Colab screenshot አምጣ"* → runs `clawreel.cli shot`
-- *"status / diag አሳየኝ"* → runs `clawreel.cli status` / `diag`
-- *"update አርግ"* → pulls latest GitHub changes safely without stopping
-- *"stop / አቁም"* → stops GitHub Action cleanly (`auto_restart` off)
-
-*(A standalone `python-fallback` option is also included in the workflow dropdown if you ever want to test Telegram directly without OpenClaw.)*
+## 3. Google Colab T4 GPU (Zero-Drive!)
+1. Open `colab/clawreel_master_render.ipynb` on Google Colab (**Runtime → Change runtime type → T4 GPU**).
+2. Add optional **Colab Secrets (🔑)** on the left sidebar: `GITHUB_REPOSITORY` (e.g. `username/repo`), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (and `GITHUB_TOKEN` only if your repo is private).
+3. Tap **Run all** once — **zero Drive popup!** It installs Blender 4.2.0 in ~55s, polls `clawreel-queue` every 5s, renders with Blender 4.2 (`OPTIX`/`CUDA` + `EEVEE Next RT` + `AgX` + `loudnorm` + `yuv420p`), and sends the `.mp4` straight to Telegram.

@@ -250,10 +250,20 @@ STORAGE_STATE_PATH = Path("/tmp/clawreel_google_state.json")
 
 
 def resolve_colab_notebook_url(notebook_url: str | None = None) -> tuple[str, str]:
-    """Resolves Colab notebook URL via: (1) explicit/secret -> (2) Drive API -> (3) GitHub Colab."""
+    """Resolves Colab notebook URL via: (1) explicit/secret -> (2) GitHub Colab (Zero-Drive) -> (3) Drive API."""
     explicit = (notebook_url or os.environ.get("COLAB_NOTEBOOK_URL", "")).strip()
     if explicit:
         return explicit, "secret"
+
+    queue_mode = os.environ.get("CLAWREEL_QUEUE_MODE", "github").strip().lower()
+    repo_slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if queue_mode != "drive" and repo_slug:
+        branch = os.environ.get("CLAWREEL_GIT_BRANCH", "main").strip() or "main"
+        nb_name = os.environ.get("CLAWREEL_NOTEBOOK_NAME", "clawreel_master_render.ipynb").strip()
+        return (
+            f"https://colab.research.google.com/github/{repo_slug}/blob/{branch}/colab/{nb_name}",
+            "github-auto",
+        )
 
     try:
         from clawreel.drive_queue import DriveQueue
@@ -264,7 +274,6 @@ def resolve_colab_notebook_url(notebook_url: str | None = None) -> tuple[str, st
     except Exception:
         pass
 
-    repo_slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
     if repo_slug:
         branch = os.environ.get("CLAWREEL_GIT_BRANCH", "main").strip() or "main"
         nb_name = os.environ.get("CLAWREEL_NOTEBOOK_NAME", "clawreel_master_render.ipynb").strip()
