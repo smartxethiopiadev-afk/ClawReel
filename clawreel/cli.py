@@ -17,7 +17,7 @@ from pathlib import Path
 
 import requests
 
-from clawreel.aistudio_bridge import run_aistudio_prompt
+from clawreel.aistudio_bridge import run_aistudio_action, run_aistudio_prompt
 from clawreel.colab_cookie_bridge import open_colab_with_cookies
 from clawreel.director import QUALITY_PRESETS, generate_package, list_live_api_models
 from clawreel.drive_queue import DriveQueue
@@ -105,6 +105,23 @@ def send_telegram_photo(photo_path: str, caption: str) -> bool:
         return resp.ok
     except Exception as exc:
         print(f"Warning: could not upload screenshot to Telegram: {exc}", file=sys.stderr)
+        return False
+
+
+def send_telegram_audio(audio_path: str, caption: str) -> bool:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and audio_path and Path(audio_path).exists()):
+        return False
+    try:
+        with open(audio_path, "rb") as aud:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendAudio",
+                data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1000]},
+                files={"audio": aud},
+                timeout=60,
+            )
+        return resp.ok
+    except Exception as exc:
+        print(f"Warning: could not upload audio to Telegram: {exc}", file=sys.stderr)
         return False
 
 
@@ -434,26 +451,125 @@ def cmd_thumbnail(args: argparse.Namespace) -> int:
         return 1
 
 
-def cmd_aistudio(args: argparse.Namespace) -> int:
+def _run_and_report_aistudio(action: str, label: str, **kwargs) -> int:
+    st = load_state()
+    if kwargs.get("new_chat"):
+        session_url = ""
+    else:
+        session_url = st.get("last_aistudio_url", "")
+    kwargs.pop("new_chat", None)
     try:
-        res = run_aistudio_prompt(
-            prompt=args.prompt,
-            youtube_url=args.youtube_url,
-            start_time=args.start,
-            end_time=args.end,
-            fps=args.fps if args.fps > 0 else None,
-            wait_sec=args.wait,
-        )
-        sent_photo = send_telegram_photo(res.get("screenshot", ""), res.get("reason", "AI Studio run"))
-        res["screenshotSentToTelegram"] = sent_photo
+        res = run_aistudio_action(action=action, session_url=session_url, **kwargs)
+        if res.get("sessionUrl"):
+            st["last_aistudio_url"] = res["sessionUrl"]
+            save_state(st)
+
+        # Send generated voice audio (or fallback voice) directly to Telegram
+        audio_file = res.get("audioPath") or res.get("fallbackAudioPath") or ""
+        if audio_file:
+            prov = res.get("provider") or res.get("fallbackProvider") or "voice"
+            res["audioSentToTelegram"] = send_telegram_audio(audio_file, f"🎙 {prov}")
+
+        # Send generated image directly to Telegram
+        if res.get("imagePath"):
+            res["imageSentToTelegram"] = send_telegram_photo(
+                res["imagePath"], "🖼 AI Studio Image Output"
+            )
+
+        # Always attach live screenshot on failure, or for inspection commands
+        send_shot = (not res.get("ok")) or action in ("new_chat", "reload", "health", "shot", "video")
+        if send_shot:
+            res["screenshotSentToTelegram"] = send_telegram_photo(
+                res.get("screenshot", ""), res.get("reason", label)
+            )
         if not res.get("ok"):
-            send_telegram_text(_format_browser_error_html("AI Studio Cookie Error", res))
+            send_telegram_text(_format_browser_error_html(label, res))
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     except Exception as exc:
-        err = record_error(exc, "aistudio")
-        send_telegram_text(f"❌ <b>AI Studio Exception</b>\n<pre>{err[:1200]}</pre>")
+        err = record_error(exc, f"aistudio-{action}")
+        send_telegram_text(f"❌ <b>{label} Exception</b>\n<pre>{err[:1200]}</pre>")
         return 1
+
+
+def cmd_aistudio(args: argparse.Namespace) -> int:
+    act = "video" if args.youtube_url else "chat"
+    return _run_and_report_aistudio(
+        act,
+        "AI Studio Cookie Error",
+        prompt=args.prompt,
+        youtube_url=args.youtube_url,
+        start_time=args.start,
+        end_time=args.end,
+        fps=args.fps if args.fps > 0 else None,
+        wait_sec=args.wait,
+        new_chat=False,
+    )
+
+
+def cmd_aistudio_new(_args: argparse.Namespace) -> int:
+    return _run_and_report_aistudio("new_chat", "AI Studio New Chat Error", new_chat=True)
+
+
+def cmd_aistudio_chat(args: argparse.Namespace) -> int:
+    return _run_and_report_aistudio(
+        "chat",
+        "AI Studio Chat Error",
+        prompt=args.prompt,
+        wait_sec=args.wait,
+        new_chat=bool(args.new),
+    )
+
+
+def cmd_aistudio_video(args: argparse.Namespace) -> int:
+    prompt = (
+        args.prompt
+        or "Analyze this YouTube video clearly in Amharic: key points, summary, and 3 best moments with timestamps."
+    )
+    return _run_and_report_aistudio(
+        "video",
+        "AI Studio Video Analysis Error",
+        prompt=prompt,
+        youtube_url=args.url,
+        start_time=args.start,
+        end_time=args.end,
+        fps=args.fps if args.fps > 0 else None,
+        wait_sec=args.wait,
+        new_chat=True,
+    )
+
+
+def cmd_aistudio_voice(args: argparse.Namespace) -> int:
+    return _run_and_report_aistudio(
+        "voice",
+        "AI Studio Voice Error",
+        prompt=args.text,
+        voice_name=args.voice,
+        wait_sec=args.wait,
+        new_chat=True,
+    )
+
+
+def cmd_aistudio_image(args: argparse.Namespace) -> int:
+    return _run_and_report_aistudio(
+        "image",
+        "AI Studio Image Error",
+        prompt=args.prompt,
+        wait_sec=args.wait,
+        new_chat=True,
+    )
+
+
+def cmd_aistudio_reload(_args: argparse.Namespace) -> int:
+    return _run_and_report_aistudio("reload", "AI Studio Reload Error", new_chat=False)
+
+
+def cmd_aistudio_health(_args: argparse.Namespace) -> int:
+    return _run_and_report_aistudio("health", "AI Studio Health Error", new_chat=False)
+
+
+def cmd_aistudio_shot(_args: argparse.Namespace) -> int:
+    return _run_and_report_aistudio("shot", "AI Studio Screenshot Error", new_chat=False)
 
 
 def cmd_status(_args: argparse.Namespace) -> int:
@@ -564,8 +680,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_ais.add_argument("--start", default="", help="Optional start offset e.g. 1m10s")
     p_ais.add_argument("--end", default="", help="Optional end offset e.g. 2m30s")
     p_ais.add_argument("--fps", type=float, default=0.0, help="Optional FPS")
-    p_ais.add_argument("--wait", type=int, default=25, help="Seconds to wait after Run")
+    p_ais.add_argument("--wait", type=int, default=35, help="Seconds to wait after Run")
     p_ais.set_defaults(func=cmd_aistudio)
+
+    sub.add_parser("aistudio-new", help="Start a brand-new AI Studio Playground chat").set_defaults(func=cmd_aistudio_new)
+
+    p_ach = sub.add_parser("aistudio-chat", help="Send prompt into AI Studio chat via cookies (continues session)")
+    p_ach.add_argument("--prompt", required=True, help="Prompt crafted by OpenClaw brain")
+    p_ach.add_argument("--new", action="store_true", help="Start a new chat first")
+    p_ach.add_argument("--wait", type=int, default=35, help="Seconds to wait for response")
+    p_ach.set_defaults(func=cmd_aistudio_chat)
+
+    p_avid = sub.add_parser("aistudio-video", help="Analyze YouTube URL inside AI Studio Playground via cookies")
+    p_avid.add_argument("--url", required=True, help="YouTube video link")
+    p_avid.add_argument("--prompt", default="", help="Question/analysis prompt")
+    p_avid.add_argument("--start", default="", help="Optional start time e.g. 1m10s")
+    p_avid.add_argument("--end", default="", help="Optional end time e.g. 2m30s")
+    p_avid.add_argument("--fps", type=float, default=0.0, help="Optional FPS")
+    p_avid.add_argument("--wait", type=int, default=45, help="Seconds to wait after Run")
+    p_avid.set_defaults(func=cmd_aistudio_video)
+
+    p_avoice = sub.add_parser("aistudio-voice", help="Generate speech via AI Studio cookies (+ edge-tts fallback) and send audio to Telegram")
+    p_avoice.add_argument("--text", required=True, help="Text to convert to speech")
+    p_avoice.add_argument("--voice", default="", help="Optional fallback edge-tts voice")
+    p_avoice.add_argument("--wait", type=int, default=35, help="Seconds to wait")
+    p_avoice.set_defaults(func=cmd_aistudio_voice)
+
+    p_aimg = sub.add_parser("aistudio-image", help="Generate image via AI Studio cookies and send to Telegram")
+    p_aimg.add_argument("--prompt", required=True, help="Image prompt")
+    p_aimg.add_argument("--wait", type=int, default=40, help="Seconds to wait")
+    p_aimg.set_defaults(func=cmd_aistudio_image)
+
+    sub.add_parser("aistudio-reload", help="Reload active AI Studio chat page and send health screenshot").set_defaults(func=cmd_aistudio_reload)
+    sub.add_parser("aistudio-health", help="Check whether AI Studio cookies are still logged in + screenshot").set_defaults(func=cmd_aistudio_health)
+    sub.add_parser("aistudio-shot", help="Capture live AI Studio screenshot and send to Telegram").set_defaults(func=cmd_aistudio_shot)
 
     sub.add_parser("status", help="Show active job, model queue, and uptime").set_defaults(func=cmd_status)
     sub.add_parser("update", help="Check GitHub for new changes and apply safely").set_defaults(func=cmd_update)

@@ -323,7 +323,15 @@ You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D 
   - Screenshot: `{py_bin} -u -m clawreel.cli shot`
   - Podcast Viral Clipper (YouTube URL): `{py_bin} -u -m clawreel.cli clip --url "<youtube_url>" --count 3`
   - Podcast Clipper via AI Studio Cookie: `{py_bin} -u -m clawreel.cli clip --url "<youtube_url>" --use-cookie`
-  - AI Studio Playground via Cookie: `{py_bin} -u -m clawreel.cli aistudio --prompt "<prompt>" [--youtube-url "<url>"]`
+  - AI Studio Remote Account Manager (API=Brain, Cookies=Hands — saves Telegram user's mobile data!):
+    - New Chat: `{py_bin} -u -m clawreel.cli aistudio-new`
+    - Continue Chat: `{py_bin} -u -m clawreel.cli aistudio-chat --prompt "<crafted_prompt>"`
+    - YouTube Link Analysis: `{py_bin} -u -m clawreel.cli aistudio-video --url "<youtube_url>" --prompt "<crafted_prompt>"`
+    - Voice Generator (sends audio to Telegram): `{py_bin} -u -m clawreel.cli aistudio-voice --text "<text>"`
+    - Image Generator (sends photo to Telegram): `{py_bin} -u -m clawreel.cli aistudio-image --prompt "<prompt>"`
+    - Reload / Refresh: `{py_bin} -u -m clawreel.cli aistudio-reload`
+    - Health Check: `{py_bin} -u -m clawreel.cli aistudio-health`
+    - Screenshot: `{py_bin} -u -m clawreel.cli aistudio-shot`
   - Separate AI Thumbnail: `{py_bin} -u -m clawreel.cli thumbnail --prompt "<prompt>" --aspect 16:9`
   - Status: `{py_bin} -u -m clawreel.cli status`
   - Diagnostics: `{py_bin} -u -m clawreel.cli diag`
