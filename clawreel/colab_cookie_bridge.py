@@ -245,6 +245,11 @@ def open_colab_with_cookies(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
 
+        console_errors: list[str] = []
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text[:160]) if msg.type == "error" else None,
+        )
         actions: list[str] = []
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
@@ -264,6 +269,8 @@ def open_colab_with_cookies(
                 browser.close()
                 return {
                     "ok": False,
+                    "url": page.url,
+                    "consoleErrors": console_errors[-5:],
                     "reason": "Google cookies expired or redirected to Sign-in (accounts.google.com). Refresh COLAB_COOKIES_B64.",
                     "screenshot": screenshot_path,
                 }
@@ -274,7 +281,9 @@ def open_colab_with_cookies(
                     browser.close()
                     return {
                         "ok": False,
-                        "reason": f"Google verification detected ({signal})",
+                        "url": page.url,
+                        "consoleErrors": console_errors[-5:],
+                        "reason": f"Google verification detected ({signal}) at {page.url}",
                         "screenshot": screenshot_path,
                     }
 
@@ -288,7 +297,9 @@ def open_colab_with_cookies(
             job_suffix = f" for {job_id}" if job_id else ""
             return {
                 "ok": True,
+                "url": current_url,
                 "actions": actions,
+                "consoleErrors": console_errors[-5:],
                 "reason": (
                     f"Opened Colab via cookie ({len(cookies)} cookies) & triggered Run all{job_suffix}{action_summary}"
                     if trigger_run_all
@@ -297,9 +308,18 @@ def open_colab_with_cookies(
                 "screenshot": screenshot_path,
             }
         except Exception as exc:
+            final_url = ""
             try:
+                final_url = page.url
                 page.screenshot(path=screenshot_path, full_page=False)
             except Exception:
                 pass
             browser.close()
-            return {"ok": False, "reason": str(exc), "actions": actions, "screenshot": screenshot_path}
+            return {
+                "ok": False,
+                "url": final_url,
+                "actions": actions,
+                "consoleErrors": console_errors[-5:],
+                "reason": f"{type(exc).__name__}: {str(exc)[:500]}",
+                "screenshot": screenshot_path,
+            }

@@ -79,7 +79,12 @@ python -u -m clawreel.cli update
 python -u -m clawreel.cli stop
 ```
 
+### 12. Run custom prompt in Google AI Studio Playground (cookies)
+```bash
+python -u -m clawreel.cli aistudio --prompt "<PROMPT>"
+```
+
 ## Formatting & Error Reporting Rules
 - Format Telegram replies cleanly for mobile screens: short bold title, `━━━━━━━━━━━━━━━━━━━━` divider, neat `├`/`└` or `•` bullets, and backticks around file names/paths/commands (so `README.md` or `SKILL.md` never turn into fake hyperlinks).
-- If ANY command returns a non-zero exit code or prints `ERROR:` / `driveError` / `playwright.ok: false`, **always show the exact error message to the user** plus one short Amharic step to fix it.
+- If ANY command returns a non-zero exit code or prints `ERROR:` / `driveError` / `ok: false` / `consoleErrors`, **always show the exact error message, URL, and confirm the live screenshot was sent to Telegram**, plus one short Amharic step to fix it.
 - Never hide errors or pretend a render started if it failed.

@@ -17,10 +17,13 @@ from pathlib import Path
 
 import requests
 
+from clawreel.aistudio_bridge import run_aistudio_prompt
 from clawreel.colab_cookie_bridge import open_colab_with_cookies
 from clawreel.director import QUALITY_PRESETS, generate_package, list_live_api_models
 from clawreel.drive_queue import DriveQueue
-from clawreel.model_router import ModelRouter
+from clawreel.model_router import ModelRouter, get_gemini_api_keys
+from clawreel.thumbnail_gen import generate_thumbnail
+from clawreel.youtube_clipper import analyze_youtube_podcast
 
 STOP_FLAG = Path(".clawreel_stop")
 RELOAD_FLAG = Path(".clawreel_reload")
@@ -121,12 +124,20 @@ def env_checklist() -> list[str]:
     if TELEGRAM_CHAT_ID:
         chat_state = "SET (numeric)" if TELEGRAM_CHAT_ID.lstrip("-").isdigit() else "INVALID (must be numeric ID)"
 
+    gemini_keys = get_gemini_api_keys()
     return [
         f"TELEGRAM_BOT_TOKEN: {flag('TELEGRAM_BOT_TOKEN')}",
         f"TELEGRAM_CHAT_ID: {chat_state}",
-        f"GEMINI_API_KEY: {flag('GEMINI_API_KEY')}",
+        f"GEMINI_API_KEYS: {len(gemini_keys)} key(s) loaded",
+        f"GROQ_API_KEY: {flag('GROQ_API_KEY')}",
+        f"OPENROUTER_API_KEY: {flag('OPENROUTER_API_KEY')}",
+        f"OPENAI_API_KEY: {flag('OPENAI_API_KEY')}",
+        f"GITHUB_TOKEN (GitHub Models): {flag('GITHUB_TOKEN')}",
+        f"HF_TOKEN (Hugging Face Thumbnails): {flag('HF_TOKEN')}",
+        f"THUMBNAIL_API_KEY: {flag('THUMBNAIL_API_KEY')}",
         f"COLAB_NOTEBOOK_URL: {flag('COLAB_NOTEBOOK_URL')}",
         f"COLAB_COOKIES_B64: {flag('COLAB_COOKIES_B64')} (cookies.json: {'EXISTS' if Path('cookies.json').exists() else 'MISSING'})",
+        f"AISTUDIO_COOKIES_B64: {flag('AISTUDIO_COOKIES_B64')}",
         f"GOOGLE_DRIVE_FOLDER_ID: {flag('GOOGLE_DRIVE_FOLDER_ID')}",
         f"GOOGLE_SERVICE_ACCOUNT_JSON: {flag('GOOGLE_SERVICE_ACCOUNT_JSON')}",
         f"Bridge Mode: {BRIDGE_MODE}",
@@ -311,6 +322,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
+def _format_browser_error_html(title: str, res: dict) -> str:
+    lines = [f"⚠️ <b>{title}</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    lines.append(f"<pre>{str(res.get('reason', 'Unknown error'))[:1000]}</pre>")
+    if res.get("url"):
+        lines.append(f"🔗 <code>{str(res['url'])[:200]}</code>")
+    c_errs = res.get("consoleErrors") or []
+    if c_errs:
+        lines.append("<b>Console Errors:</b>\n<pre>" + "\n".join(str(e) for e in c_errs[-3:])[:500] + "</pre>")
+    return "\n".join(lines)
+
+
 def cmd_colab_run(_args: argparse.Namespace) -> int:
     st = load_state()
     job_id = st.get("last_job_id", "")
@@ -326,7 +348,7 @@ def cmd_colab_run(_args: argparse.Namespace) -> int:
                 f"⚡ Actions · <code>{', '.join(res.get('actions') or ['Control+F9'])}</code>"
             )
         else:
-            send_telegram_text(f"⚠️ <b>Colab Run all Error</b>\n<pre>{str(res.get('reason', 'Unknown error'))[:1200]}</pre>")
+            send_telegram_text(_format_browser_error_html("Colab Run all Error", res))
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     except Exception as exc:
@@ -340,10 +362,97 @@ def cmd_shot(_args: argparse.Namespace) -> int:
         res = open_colab_with_cookies(None, "cookies.json", False, "")
         sent_photo = send_telegram_photo(res.get("screenshot", ""), res.get("reason", "Colab screenshot"))
         res["screenshotSentToTelegram"] = sent_photo
+        if not res.get("ok"):
+            send_telegram_text(_format_browser_error_html("Colab Screenshot Error", res))
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     except Exception as exc:
-        record_error(exc, "shot")
+        err = record_error(exc, "shot")
+        send_telegram_text(f"❌ <b>Colab Screenshot Exception</b>\n<pre>{err[:1200]}</pre>")
+        return 1
+
+
+def cmd_clip(args: argparse.Namespace) -> int:
+    st = load_state()
+    router = get_router(st)
+    try:
+        if getattr(args, "use_cookie", False):
+            prompt = (
+                args.prompt
+                or f"Find the {args.count} most viral 25-60s moments for TikTok/Shorts in Amharic with exact timestamps, hooks, and captions."
+            )
+            res = run_aistudio_prompt(
+                prompt=prompt,
+                youtube_url=args.url,
+                start_time=args.start,
+                end_time=args.end,
+                fps=args.fps if args.fps > 0 else None,
+            )
+            sent_photo = send_telegram_photo(res.get("screenshot", ""), res.get("reason", "AI Studio YouTube Clip"))
+            res["screenshotSentToTelegram"] = sent_photo
+            if not res.get("ok"):
+                send_telegram_text(_format_browser_error_html("AI Studio Cookie Clip Error", res))
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+
+        data = analyze_youtube_podcast(
+            youtube_url=args.url,
+            router=router,
+            start_time=args.start,
+            end_time=args.end,
+            fps=args.fps if args.fps > 0 else None,
+            clip_count=args.count,
+            lang=args.lang,
+            custom_prompt=args.prompt,
+        )
+        st["last_clip_plan"] = data
+        save_state(st)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        err = record_error(exc, "clip")
+        send_telegram_text(f"❌ <b>Podcast Clip Error</b>\n<pre>{err[:1400]}</pre>")
+        return 1
+
+
+def cmd_thumbnail(args: argparse.Namespace) -> int:
+    try:
+        res = generate_thumbnail(prompt=args.prompt, aspect_ratio=args.aspect)
+        if res.get("ok") and res.get("path"):
+            caption = (
+                f"🖼 AI Thumbnail ({res.get('provider')} / {res.get('model')})\n"
+                f"📐 {args.aspect} · {res.get('sizeKb')} KB"
+            )
+            res["sentToTelegram"] = send_telegram_photo(res["path"], caption)
+        else:
+            send_telegram_text(f"⚠️ <b>Thumbnail AI Error</b>\n<pre>{str(res.get('error', ''))[:1200]}</pre>")
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        err = record_error(exc, "thumbnail")
+        send_telegram_text(f"❌ <b>Thumbnail Exception</b>\n<pre>{err[:1200]}</pre>")
+        return 1
+
+
+def cmd_aistudio(args: argparse.Namespace) -> int:
+    try:
+        res = run_aistudio_prompt(
+            prompt=args.prompt,
+            youtube_url=args.youtube_url,
+            start_time=args.start,
+            end_time=args.end,
+            fps=args.fps if args.fps > 0 else None,
+            wait_sec=args.wait,
+        )
+        sent_photo = send_telegram_photo(res.get("screenshot", ""), res.get("reason", "AI Studio run"))
+        res["screenshotSentToTelegram"] = sent_photo
+        if not res.get("ok"):
+            send_telegram_text(_format_browser_error_html("AI Studio Cookie Error", res))
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        err = record_error(exc, "aistudio")
+        send_telegram_text(f"❌ <b>AI Studio Exception</b>\n<pre>{err[:1200]}</pre>")
         return 1
 
 
@@ -432,6 +541,32 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("colab-run", help="Open Colab via cookie and trigger Runtime -> Run all automatically").set_defaults(func=cmd_colab_run)
     sub.add_parser("shot", help="Capture live Colab screenshot and send to Telegram").set_defaults(func=cmd_shot)
+
+    p_clip = sub.add_parser("clip", help="Analyze YouTube podcast URL and find viral TikTok/Shorts clips")
+    p_clip.add_argument("--url", required=True, help="YouTube video URL")
+    p_clip.add_argument("--start", default="", help="Optional start offset e.g. 1m10s")
+    p_clip.add_argument("--end", default="", help="Optional end offset e.g. 2m30s")
+    p_clip.add_argument("--fps", type=float, default=0.0, help="Optional FPS sampling")
+    p_clip.add_argument("--count", type=int, default=3, help="Number of viral clips to extract")
+    p_clip.add_argument("--lang", default="Amharic", help="Caption/hook language")
+    p_clip.add_argument("--prompt", default="", help="Optional custom analysis prompt")
+    p_clip.add_argument("--use-cookie", action="store_true", help="Run via AI Studio browser cookie bridge")
+    p_clip.set_defaults(func=cmd_clip)
+
+    p_thumb = sub.add_parser("thumbnail", help="Generate thumbnail with separate AI provider (HF FLUX / Imagen / free)")
+    p_thumb.add_argument("--prompt", required=True, help="Thumbnail visual prompt")
+    p_thumb.add_argument("--aspect", default="16:9", choices=["16:9", "9:16", "1:1"], help="Aspect ratio")
+    p_thumb.set_defaults(func=cmd_thumbnail)
+
+    p_ais = sub.add_parser("aistudio", help="Run prompt in Google AI Studio Playground via account cookies")
+    p_ais.add_argument("--prompt", required=True, help="Prompt to send")
+    p_ais.add_argument("--youtube-url", default="", help="Optional YouTube URL to attach")
+    p_ais.add_argument("--start", default="", help="Optional start offset e.g. 1m10s")
+    p_ais.add_argument("--end", default="", help="Optional end offset e.g. 2m30s")
+    p_ais.add_argument("--fps", type=float, default=0.0, help="Optional FPS")
+    p_ais.add_argument("--wait", type=int, default=25, help="Seconds to wait after Run")
+    p_ais.set_defaults(func=cmd_aistudio)
+
     sub.add_parser("status", help="Show active job, model queue, and uptime").set_defaults(func=cmd_status)
     sub.add_parser("update", help="Check GitHub for new changes and apply safely").set_defaults(func=cmd_update)
     sub.add_parser("stop", help="Stop the running GitHub Action cleanly").set_defaults(func=cmd_stop)

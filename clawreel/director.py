@@ -7,7 +7,12 @@ from typing import Callable
 
 import requests
 
-from clawreel.model_router import DEPRECATED_EXACT, DEPRECATED_PREFIXES, ModelRouter
+from clawreel.model_router import (
+    DEPRECATED_EXACT,
+    DEPRECATED_PREFIXES,
+    ModelRouter,
+    get_gemini_api_keys,
+)
 
 QUALITY_PRESETS = {
     "turbo": {
@@ -65,9 +70,10 @@ def resolve_quality_settings(preset_override: str | None = None) -> tuple[str, d
 
 
 def list_live_api_models() -> list[str]:
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is missing from GitHub Actions Secrets.")
+    keys = get_gemini_api_keys()
+    if not keys:
+        raise RuntimeError("GEMINI_API_KEY / GEMINI_API_KEYS is missing from GitHub Actions Secrets.")
+    api_key = keys[0]
     resp = requests.get(
         "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
         headers={"x-goog-api-key": api_key},

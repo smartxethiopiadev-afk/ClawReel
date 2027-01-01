@@ -27,7 +27,7 @@ from pathlib import Path
 
 import requests
 
-from clawreel.model_router import parse_model_names
+from clawreel.model_router import get_gemini_api_keys, parse_model_names
 
 STOP_FLAG = Path(".clawreel_stop")
 RELOAD_FLAG = Path(".clawreel_reload")
@@ -43,7 +43,8 @@ SKILL_DST = OPENCLAW_WORKSPACE / "skills" / "clawreel-video" / "SKILL.md"
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_KEYS = get_gemini_api_keys()
+GEMINI_API_KEY = GEMINI_KEYS[0] if GEMINI_KEYS else os.environ.get("GEMINI_API_KEY", "").strip()
 BRIDGE_MODE = os.environ.get("CLAWREEL_BRIDGE_MODE", "hybrid")
 MAX_RUNTIME_SEC = int(os.environ.get("CLAWREEL_MAX_RUNTIME_MIN", "340")) * 60
 UPDATE_CHECK_SEC = max(15, int(os.environ.get("CLAWREEL_UPDATE_CHECK_SEC", "30")))
@@ -217,9 +218,12 @@ def log_diagnostics() -> None:
     log(f"  Commit: {current_commit_short()} | Branch: {detect_git_branch()} | Auto-Update: {AUTO_UPDATE_ENABLED} ({UPDATE_CHECK_SEC}s)")
     log(f"  TELEGRAM_BOT_TOKEN: {flag('TELEGRAM_BOT_TOKEN')}")
     log(f"  TELEGRAM_CHAT_ID: {chat_state}")
-    log(f"  GEMINI_API_KEY: {flag('GEMINI_API_KEY')}")
+    log(f"  GEMINI_API_KEYS: {len(get_gemini_api_keys())} key(s) loaded")
+    log(f"  GROQ_API_KEY: {flag('GROQ_API_KEY')} | OPENROUTER_API_KEY: {flag('OPENROUTER_API_KEY')} | OPENAI_API_KEY: {flag('OPENAI_API_KEY')}")
+    log(f"  HF_TOKEN (Thumbnails): {flag('HF_TOKEN')} | THUMBNAIL_API_KEY: {flag('THUMBNAIL_API_KEY')}")
     log(f"  COLAB_NOTEBOOK_URL: {flag('COLAB_NOTEBOOK_URL')}")
     log(f"  COLAB_COOKIES_B64: {flag('COLAB_COOKIES_B64')} (cookies.json: {'EXISTS' if Path('cookies.json').exists() else 'MISSING'})")
+    log(f"  AISTUDIO_COOKIES_B64: {flag('AISTUDIO_COOKIES_B64')}")
     log(f"  GOOGLE_DRIVE_FOLDER_ID: {flag('GOOGLE_DRIVE_FOLDER_ID')}")
     log(f"  GOOGLE_SERVICE_ACCOUNT_JSON: {flag('GOOGLE_SERVICE_ACCOUNT_JSON')}")
     log(f"  Bridge Mode: {BRIDGE_MODE}")
@@ -289,27 +293,38 @@ def write_openclaw_config_and_workspace() -> None:
     log(f"Wrote OpenClaw config to {OPENCLAW_CONFIG} (primary={primary_model or 'none'}, fallbacks={len(fallback_models)})")
 
     py_bin = sys.executable
-    if SKILL_SRC.exists():
-        skill_text = SKILL_SRC.read_text(encoding="utf-8").replace(
-            "python -u -m clawreel.cli",
-            f"{py_bin} -u -m clawreel.cli",
-        )
-        SKILL_DST.write_text(skill_text, encoding="utf-8")
-        log(f"Synced OpenClaw skill to {SKILL_DST} (pinned Python={py_bin})")
+    skills_root = REPO_ROOT / "skills"
+    synced_skills: list[str] = []
+    if skills_root.is_dir():
+        for skill_md in sorted(skills_root.glob("*/SKILL.md")):
+            dst = OPENCLAW_WORKSPACE / "skills" / skill_md.parent.name / "SKILL.md"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            skill_text = skill_md.read_text(encoding="utf-8").replace(
+                "python -u -m clawreel.cli",
+                f"{py_bin} -u -m clawreel.cli",
+            )
+            dst.write_text(skill_text, encoding="utf-8")
+            synced_skills.append(skill_md.parent.name)
+        log(f"Synced OpenClaw skills ({', '.join(synced_skills)}) (pinned Python={py_bin})")
 
     soul_text = f"""# ClawReel OpenClaw Agent (SOUL)
 
-You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D YouTube videos from Telegram.
+You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D YouTube videos, YouTube podcast viral clipping, and AI thumbnails from Telegram.
 - Always respond in friendly, clean, phone-friendly **Amharic** (keep commands/paths/model IDs/errors in English).
 - Format every Telegram reply neatly with short sections, clean bullets (`├` / `└` or `•`), monospace backticks around filenames/paths/commands (so `.md` names never become fake hyperlinks), and a clear divider (`━━━━━━━━━━━━━━━━━━━━`) between header and details.
-- Whenever an error happens, **never hide it** — show the exact error message and one clear next step.
+- Whenever ANY error happens (especially Colab / AI Studio / cookies / API quota), **never hide it** — show the exact error message, URL/console error if available, confirm screenshot was sent to Telegram, and give one clear next step.
 - Repo root path is `{REPO_ROOT}`.
+- Active Skills: `{', '.join(synced_skills) or 'clawreel-video'}`.
 - **CRITICAL**: Always run CLI commands using the exact Python 3.11 interpreter `{py_bin}` (NEVER `/usr/bin/python`):
-  - Generate & Run: `{py_bin} -u -m clawreel.cli run --topic "<topic>"`
+  - Generate & Run 3D Video: `{py_bin} -u -m clawreel.cli run --topic "<topic>"`
   - Generate only: `{py_bin} -u -m clawreel.cli generate --topic "<topic>"`
   - Run pending: `{py_bin} -u -m clawreel.cli run`
   - Colab Run all: `{py_bin} -u -m clawreel.cli colab-run`
   - Screenshot: `{py_bin} -u -m clawreel.cli shot`
+  - Podcast Viral Clipper (YouTube URL): `{py_bin} -u -m clawreel.cli clip --url "<youtube_url>" --count 3`
+  - Podcast Clipper via AI Studio Cookie: `{py_bin} -u -m clawreel.cli clip --url "<youtube_url>" --use-cookie`
+  - AI Studio Playground via Cookie: `{py_bin} -u -m clawreel.cli aistudio --prompt "<prompt>" [--youtube-url "<url>"]`
+  - Separate AI Thumbnail: `{py_bin} -u -m clawreel.cli thumbnail --prompt "<prompt>" --aspect 16:9`
   - Status: `{py_bin} -u -m clawreel.cli status`
   - Diagnostics: `{py_bin} -u -m clawreel.cli diag`
   - Models: `{py_bin} -u -m clawreel.cli models` / `api-models` / `set-models "m1, m2"`
