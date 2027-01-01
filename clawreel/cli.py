@@ -115,6 +115,29 @@ def send_telegram_photo(photo_path: str, caption: str) -> bool:
         return False
 
 
+def send_telegram_inline_button(text: str, button_label: str, button_url: str) -> bool:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and button_url):
+        return False
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": text[:3900],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "reply_markup": {
+                    "inline_keyboard": [[{"text": button_label, "url": button_url}]]
+                },
+            },
+            timeout=15,
+        )
+        return resp.ok
+    except Exception as exc:
+        print(f"Warning: could not send inline link button: {exc}", file=sys.stderr)
+        return False
+
+
 def send_telegram_audio(audio_path: str, caption: str) -> bool:
     if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and audio_path and Path(audio_path).exists()):
         return False
@@ -354,14 +377,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         send_telegram_text(f"⚠️ <b>Drive Queue Error</b>\n<pre>{err[:1400]}</pre>")
 
     has_colab_creds = bool(
-        os.environ.get("COLAB_NOTEBOOK_URL", "").strip()
-        and (
-            Path("cookies.json").exists()
-            or os.environ.get("COLAB_COOKIES_JSON", "").strip()
-            or os.environ.get("AISTUDIO_COOKIES_JSON", "").strip()
-            or os.environ.get("COLAB_COOKIES_B64", "").strip()
-            or os.environ.get("AISTUDIO_COOKIES_B64", "").strip()
-        )
+        Path("cookies.json").exists()
+        or os.environ.get("COLAB_COOKIES_JSON", "").strip()
+        or os.environ.get("AISTUDIO_COOKIES_JSON", "").strip()
+        or os.environ.get("COLAB_COOKIES_B64", "").strip()
+        or os.environ.get("AISTUDIO_COOKIES_B64", "").strip()
     )
     if BRIDGE_MODE in ("hybrid", "playwright") or has_colab_creds:
         try:
@@ -369,6 +389,17 @@ def cmd_run(args: argparse.Namespace) -> int:
             result["playwright"] = res
             sent_photo = send_telegram_photo(res.get("screenshot", ""), res.get("reason", "Colab status"))
             result["screenshotSentToTelegram"] = sent_photo
+            if not res.get("ok"):
+                err_html = _format_browser_error_html("Colab Auto-Open Error", res)
+                nb_url = str(res.get("notebookUrl") or "").strip()
+                if nb_url:
+                    send_telegram_inline_button(
+                        err_html + "\n\n💡 <i>በስልክህ 1 ጊዜ ለመክፈት ከታች ያለውን button ተጫን!</i>",
+                        "🚀 Open Colab Notebook",
+                        nb_url,
+                    )
+                else:
+                    send_telegram_text(err_html)
             result["ok"] = bool(res.get("ok") or result.get("driveQueued"))
         except Exception as exc:
             err = record_error(exc, "playwright")
@@ -376,7 +407,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             result["ok"] = bool(result.get("driveQueued"))
     else:
         result["ok"] = bool(result.get("driveQueued"))
-        result["note"] = "Fast drive-queue active: paste raw JSON into COLAB_COOKIES_JSON & set COLAB_NOTEBOOK_URL for automatic Run all."
+        result["note"] = "Fast drive-queue active: paste raw JSON into COLAB_COOKIES_JSON for automatic Run all (Colab URL auto-discovers from Drive or GitHub)."
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["ok"] else 1
@@ -417,7 +448,16 @@ def cmd_colab_run(_args: argparse.Namespace) -> int:
                 f"⚡ Actions · <code>{', '.join(res.get('actions') or ['Control+F9'])}</code>"
             )
         else:
-            send_telegram_text(_format_browser_error_html("Colab Run all Error", res))
+            err_html = _format_browser_error_html("Colab Run all Error", res)
+            nb_url = str(res.get("notebookUrl") or "").strip()
+            if nb_url:
+                send_telegram_inline_button(
+                    err_html + "\n\n💡 <i>በስልክህ 1 ጊዜ ለመክፈት ከታች ያለውን button ተጫን!</i>",
+                    "🚀 Open Colab Notebook",
+                    nb_url,
+                )
+            else:
+                send_telegram_text(err_html)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     except Exception as exc:
@@ -432,7 +472,16 @@ def cmd_shot(_args: argparse.Namespace) -> int:
         sent_photo = send_telegram_photo(res.get("screenshot", ""), res.get("reason", "Colab screenshot"))
         res["screenshotSentToTelegram"] = sent_photo
         if not res.get("ok"):
-            send_telegram_text(_format_browser_error_html("Colab Screenshot Error", res))
+            err_html = _format_browser_error_html("Colab Screenshot Error", res)
+            nb_url = str(res.get("notebookUrl") or "").strip()
+            if nb_url:
+                send_telegram_inline_button(
+                    err_html + "\n\n💡 <i>በስልክህ 1 ጊዜ ለመክፈት ከታች ያለውን button ተጫን!</i>",
+                    "🚀 Open Colab Notebook",
+                    nb_url,
+                )
+            else:
+                send_telegram_text(err_html)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     except Exception as exc:

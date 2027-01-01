@@ -254,6 +254,36 @@ def _launch_chromium(p: object) -> object:
         raise
 
 
+STORAGE_STATE_PATH = Path("/tmp/clawreel_google_state.json")
+
+
+def resolve_colab_notebook_url(notebook_url: str | None = None) -> tuple[str, str]:
+    """Resolves Colab notebook URL via: (1) explicit/secret -> (2) Drive API -> (3) GitHub Colab."""
+    explicit = (notebook_url or os.environ.get("COLAB_NOTEBOOK_URL", "")).strip()
+    if explicit:
+        return explicit, "secret"
+
+    try:
+        from clawreel.drive_queue import DriveQueue
+
+        found = DriveQueue().find_notebook_url()
+        if found:
+            return found, "drive-auto"
+    except Exception:
+        pass
+
+    repo_slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if repo_slug:
+        branch = os.environ.get("CLAWREEL_GIT_BRANCH", "main").strip() or "main"
+        nb_name = os.environ.get("CLAWREEL_NOTEBOOK_NAME", "clawreel_master_render.ipynb").strip()
+        return (
+            f"https://colab.research.google.com/github/{repo_slug}/blob/{branch}/colab/{nb_name}",
+            "github-auto",
+        )
+
+    return "", "none"
+
+
 def open_colab_with_cookies(
     notebook_url: str | None = None,
     cookies_path: str = "cookies.json",
@@ -261,19 +291,24 @@ def open_colab_with_cookies(
     job_id: str = "",
     screenshot_path: str = "/tmp/clawreel_colab.png",
 ) -> dict:
-    url = (notebook_url or os.environ.get("COLAB_NOTEBOOK_URL", "")).strip()
+    url, url_source = resolve_colab_notebook_url(notebook_url)
     if not url:
-        return {"ok": False, "reason": "COLAB_NOTEBOOK_URL secret is not set.", "screenshot": ""}
+        return {
+            "ok": False,
+            "reason": "COLAB_NOTEBOOK_URL could not be resolved from secret, Drive, or GitHub.",
+            "screenshot": "",
+        }
 
     try:
         raw_cookies = _load_raw_cookies(cookies_path)
     except FileNotFoundError as exc:
-        return {"ok": False, "reason": str(exc), "screenshot": ""}
+        return {"ok": False, "notebookUrl": url, "urlSource": url_source, "reason": str(exc), "screenshot": ""}
     except Exception as exc:
-        return {"ok": False, "reason": f"Invalid cookies data: {exc}", "screenshot": ""}
+        return {"ok": False, "notebookUrl": url, "urlSource": url_source, "reason": f"Invalid cookies data: {exc}", "screenshot": ""}
 
     cookies = normalize_cookies_for_playwright(raw_cookies)
     cookie_diag = inspect_google_cookies(cookies)
+    cookie_diag["urlSource"] = url_source
 
     from playwright.sync_api import sync_playwright
 
@@ -281,15 +316,27 @@ def open_colab_with_cookies(
         try:
             browser = _launch_chromium(p)
         except Exception as exc:
-            return {"ok": False, "reason": str(exc), "cookieDiag": cookie_diag, "screenshot": ""}
-        context = browser.new_context(
-            viewport={"width": 1366, "height": 900},
-            user_agent=(
+            return {
+                "ok": False,
+                "notebookUrl": url,
+                "urlSource": url_source,
+                "reason": str(exc),
+                "cookieDiag": cookie_diag,
+                "screenshot": "",
+            }
+
+        ctx_kwargs: dict = {
+            "viewport": {"width": 1366, "height": 900},
+            "user_agent": (
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             ),
-            locale="en-US",
-        )
+            "locale": "en-US",
+        }
+        if STORAGE_STATE_PATH.exists():
+            ctx_kwargs["storage_state"] = str(STORAGE_STATE_PATH)
+        context = browser.new_context(**ctx_kwargs)
+
         inject_stats = add_cookies_safely(context, cookies)
         cookie_diag["loaded"] = inject_stats["loaded"]
         cookie_diag["rejectedCount"] = len(inject_stats["rejected"])
@@ -303,8 +350,16 @@ def open_colab_with_cookies(
             "console",
             lambda msg: console_errors.append(msg.text[:160]) if msg.type == "error" else None,
         )
-        actions: list[str] = []
+        actions: list[str] = [f"Notebook URL ({url_source})"]
         try:
+            # Fast warm-up on google.com origin so rotating/session cookies settle before Colab
+            try:
+                page.goto("https://www.google.com/ncr", wait_until="domcontentloaded", timeout=20000)
+                time.sleep(1.5)
+                actions.append("Warmed google.com session")
+            except Exception:
+                pass
+
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
             try:
                 page.wait_for_selector(
@@ -322,18 +377,20 @@ def open_colab_with_cookies(
                 browser.close()
                 missing = cookie_diag["missingAuthCookies"]
                 missing_hint = (
-                    f" Missing Google auth cookies: {', '.join(missing[:5])} (export from accounts.google.com / google.com!)."
+                    f" Missing Google auth cookies: {', '.join(missing[:5])} (export while logged in at accounts.google.com!)."
                     if missing
-                    else " All core cookie names were present — Google rejected session from datacenter IP or cookies expired."
+                    else " All core cookie names were present — Google rejected session from GitHub US IP or cookies expired."
                 )
                 return {
                     "ok": False,
+                    "notebookUrl": url,
+                    "urlSource": url_source,
                     "url": page.url,
                     "cookieDiag": cookie_diag,
                     "consoleErrors": console_errors[-5:],
                     "reason": (
                         f"Google redirected to Sign-in ({inject_stats['loaded']}/{len(cookies)} cookies accepted)."
-                        f"{missing_hint} Paste fresh raw JSON into COLAB_COOKIES_JSON."
+                        f"{missing_hint} Paste fresh raw JSON into COLAB_COOKIES_JSON (or tap the button below to open Colab directly on your phone!)."
                     ),
                     "screenshot": screenshot_path,
                 }
@@ -344,11 +401,20 @@ def open_colab_with_cookies(
                     browser.close()
                     return {
                         "ok": False,
+                        "notebookUrl": url,
+                        "urlSource": url_source,
                         "url": page.url,
+                        "cookieDiag": cookie_diag,
                         "consoleErrors": console_errors[-5:],
                         "reason": f"Google verification detected ({signal}) at {page.url}",
                         "screenshot": screenshot_path,
                     }
+
+            try:
+                context.storage_state(path=str(STORAGE_STATE_PATH))
+                actions.append("Saved Google session state")
+            except Exception:
+                pass
 
             if trigger_run_all:
                 _trigger_colab_run_all(page, actions)
@@ -360,13 +426,16 @@ def open_colab_with_cookies(
             job_suffix = f" for {job_id}" if job_id else ""
             return {
                 "ok": True,
+                "notebookUrl": url,
+                "urlSource": url_source,
                 "url": current_url,
+                "cookieDiag": cookie_diag,
                 "actions": actions,
                 "consoleErrors": console_errors[-5:],
                 "reason": (
-                    f"Opened Colab via cookie ({len(cookies)} cookies) & triggered Run all{job_suffix}{action_summary}"
+                    f"Opened Colab via cookie ({inject_stats['loaded']}/{len(cookies)} cookies, {url_source}) & triggered Run all{job_suffix}{action_summary}"
                     if trigger_run_all
-                    else f"Captured live Colab screenshot ({len(cookies)} cookies)"
+                    else f"Captured live Colab screenshot ({inject_stats['loaded']}/{len(cookies)} cookies, {url_source})"
                 ),
                 "screenshot": screenshot_path,
             }
@@ -380,7 +449,10 @@ def open_colab_with_cookies(
             browser.close()
             return {
                 "ok": False,
+                "notebookUrl": url,
+                "urlSource": url_source,
                 "url": final_url,
+                "cookieDiag": cookie_diag,
                 "actions": actions,
                 "consoleErrors": console_errors[-5:],
                 "reason": f"{type(exc).__name__}: {str(exc)[:500]}",

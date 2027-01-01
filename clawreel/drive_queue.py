@@ -199,3 +199,30 @@ class DriveQueue:
                     return {"job_id": job_id, "status": j.get("status", "waiting_for_colab_pickup")}
 
         return {"job_id": job_id, "status": "waiting_for_colab_pickup"}
+
+    def find_notebook_url(self, notebook_name: str | None = None) -> str:
+        """Auto-discovers the Colab notebook URL inside Google Drive (returns '' if unavailable)."""
+        if self.drive is None:
+            return ""
+        name = (notebook_name or os.environ.get("CLAWREEL_NOTEBOOK_NAME", "clawreel_master_render.ipynb")).strip()
+        try:
+            in_folder = self._find_file(name)
+            if in_folder and in_folder.get("id"):
+                return f"https://colab.research.google.com/drive/{in_folder['id']}"
+            files = (
+                self.drive.files()
+                .list(
+                    q=f"name = '{name}' and trashed = false",
+                    fields="files(id,name)",
+                    pageSize=5,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute()
+                .get("files", [])
+            )
+            if files and files[0].get("id"):
+                return f"https://colab.research.google.com/drive/{files[0]['id']}"
+        except Exception:
+            return ""
+        return ""
