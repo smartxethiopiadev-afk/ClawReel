@@ -308,6 +308,7 @@ You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D 
   - Generate & Run: `{py_bin} -u -m clawreel.cli run --topic "<topic>"`
   - Generate only: `{py_bin} -u -m clawreel.cli generate --topic "<topic>"`
   - Run pending: `{py_bin} -u -m clawreel.cli run`
+  - Colab Run all: `{py_bin} -u -m clawreel.cli colab-run`
   - Screenshot: `{py_bin} -u -m clawreel.cli shot`
   - Status: `{py_bin} -u -m clawreel.cli status`
   - Diagnostics: `{py_bin} -u -m clawreel.cli diag`

@@ -78,6 +78,90 @@ def normalize_cookies_for_playwright(raw_data: object) -> list[dict]:
     return cleaned
 
 
+def _load_raw_cookies(cookies_path: str = "cookies.json") -> object:
+    cookie_file = Path(cookies_path)
+    if cookie_file.exists():
+        raw_text = cookie_file.read_text(encoding="utf-8").strip()
+        if raw_text:
+            return json.loads(raw_text)
+
+    b64_env = os.environ.get("COLAB_COOKIES_B64", "").strip()
+    if not b64_env:
+        raise FileNotFoundError(
+            "cookies.json not found — configure COLAB_COOKIES_B64 in GitHub Secrets."
+        )
+    if b64_env.startswith("[") or b64_env.startswith("{"):
+        return json.loads(b64_env)
+
+    import base64
+
+    compact = "".join(b64_env.split())
+    pad = (-len(compact)) % 4
+    decoded = base64.b64decode(compact + ("=" * pad)).decode("utf-8")
+    return json.loads(decoded)
+
+
+def _click_dialog_buttons(page: object, actions: list[str]) -> None:
+    """Auto-confirms Colab trust/Drive modals ('Run anyway', 'Connect to Google Drive')."""
+    labels = (
+        ("Run anyway", "Clicked 'Run anyway'"),
+        ("Connect to Google Drive", "Clicked 'Connect to Google Drive'"),
+        ("Permit", "Clicked 'Permit'"),
+    )
+    for label, note in labels:
+        try:
+            btn = page.locator(
+                f"md-dialog button:has-text('{label}'), "
+                f"paper-dialog button:has-text('{label}'), "
+                f"mwc-dialog button:has-text('{label}'), "
+                f"colab-dialog button:has-text('{label}'), "
+                f"button:has-text('{label}')"
+            ).first
+            if btn.is_visible(timeout=400):
+                btn.click(timeout=2000)
+                if note not in actions:
+                    actions.append(note)
+                time.sleep(1.5)
+        except Exception:
+            pass
+
+
+def _trigger_colab_run_all(page: object, actions: list[str]) -> None:
+    """Clicks Connect if needed, then triggers Runtime -> Run all (menu + Ctrl+F9)."""
+    try:
+        connect_btn = page.locator("colab-connect-button button, #connect").first
+        if connect_btn.is_visible(timeout=1500):
+            txt = (connect_btn.inner_text(timeout=1000) or "").strip().lower()
+            if "connect" in txt and "connected" not in txt and "reconnect" not in txt:
+                connect_btn.click(timeout=2500)
+                actions.append("Clicked Connect")
+                time.sleep(3)
+    except Exception:
+        pass
+
+    clicked_menu = False
+    try:
+        runtime_menu = page.locator("#runtime-menu-button, [aria-label='Runtime'], colab-menu-button:has-text('Runtime')").first
+        if runtime_menu.is_visible(timeout=2000):
+            runtime_menu.click(timeout=2500)
+            time.sleep(0.8)
+            run_all_item = page.locator("[command='runall'], :text-is('Run all'), paper-item:has-text('Run all')").first
+            if run_all_item.is_visible(timeout=2000):
+                run_all_item.click(timeout=2500)
+                clicked_menu = True
+                actions.append("Clicked Runtime -> Run all")
+    except Exception:
+        pass
+
+    if not clicked_menu:
+        page.keyboard.press("Control+F9")
+        actions.append("Pressed Control+F9 (Run all)")
+
+    for _ in range(5):
+        time.sleep(2.0)
+        _click_dialog_buttons(page, actions)
+
+
 def open_colab_with_cookies(
     notebook_url: str | None = None,
     cookies_path: str = "cookies.json",
@@ -89,30 +173,63 @@ def open_colab_with_cookies(
     if not url:
         return {"ok": False, "reason": "COLAB_NOTEBOOK_URL secret is not set.", "screenshot": ""}
 
-    cookie_file = Path(cookies_path)
-    if not cookie_file.exists():
-        return {
-            "ok": False,
-            "reason": "cookies.json not found — configure COLAB_COOKIES_B64 in GitHub Secrets.",
-            "screenshot": "",
-        }
+    try:
+        raw_cookies = _load_raw_cookies(cookies_path)
+    except FileNotFoundError as exc:
+        return {"ok": False, "reason": str(exc), "screenshot": ""}
+    except Exception as exc:
+        return {"ok": False, "reason": f"Invalid cookies data: {exc}", "screenshot": ""}
 
-    raw_cookies = json.loads(cookie_file.read_text(encoding="utf-8"))
     cookies = normalize_cookies_for_playwright(raw_cookies)
 
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 1280, "height": 800})
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+            ],
+        )
+        context = browser.new_context(
+            viewport={"width": 1366, "height": 900},
+            user_agent=(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            locale="en-US",
+        )
         context.add_cookies(cookies)
         page = context.new_page()
+        page.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
 
+        actions: list[str] = []
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            time.sleep(6)
+            try:
+                page.wait_for_selector(
+                    "#top-toolbar, #runtime-menu-button, colab-run-button, form[action*='signin']",
+                    timeout=18000,
+                )
+            except Exception:
+                pass
+            time.sleep(3)
 
+            current_url = (page.url or "").lower()
             html_lower = page.content().lower()
+            if "accounts.google.com" in current_url:
+                page.screenshot(path=screenshot_path, full_page=False)
+                browser.close()
+                return {
+                    "ok": False,
+                    "reason": "Google cookies expired or redirected to Sign-in (accounts.google.com). Refresh COLAB_COOKIES_B64.",
+                    "screenshot": screenshot_path,
+                }
+
             for signal in CAPTCHA_SIGNALS:
                 if signal in html_lower:
                     page.screenshot(path=screenshot_path, full_page=False)
@@ -124,15 +241,18 @@ def open_colab_with_cookies(
                     }
 
             if trigger_run_all:
-                page.keyboard.press("Control+F9")
-                time.sleep(5)
+                _trigger_colab_run_all(page, actions)
+                time.sleep(3)
 
             page.screenshot(path=screenshot_path, full_page=False)
             browser.close()
+            action_summary = f" [{', '.join(actions)}]" if actions else ""
+            job_suffix = f" for {job_id}" if job_id else ""
             return {
                 "ok": True,
+                "actions": actions,
                 "reason": (
-                    f"Opened Colab via cookie ({len(cookies)} cookies) & pressed Run all for {job_id}"
+                    f"Opened Colab via cookie ({len(cookies)} cookies) & triggered Run all{job_suffix}{action_summary}"
                     if trigger_run_all
                     else f"Captured live Colab screenshot ({len(cookies)} cookies)"
                 ),
@@ -144,4 +264,4 @@ def open_colab_with_cookies(
             except Exception:
                 pass
             browser.close()
-            return {"ok": False, "reason": str(exc), "screenshot": screenshot_path}
+            return {"ok": False, "reason": str(exc), "actions": actions, "screenshot": screenshot_path}

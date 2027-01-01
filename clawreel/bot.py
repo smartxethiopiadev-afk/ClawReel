@@ -530,6 +530,25 @@ async def cmd_set_models(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         await safe_reply(update, f"❌ <b>Model update error</b>\n<pre>{esc(format_error(exc, 'set_models'))}</pre>")
 
 
+async def cmd_runall(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await check_auth(update):
+        return
+    if BRIDGE_MODE == "drive-queue":
+        await safe_reply(
+            update,
+            "⚠️ <b>Run all በዚህ mode አይሰራም</b>\n"
+            "አሁን <code>drive-queue</code> mode ላይ ነህ (Chromium አልተጫነም)።\n"
+            "በ <code>hybrid</code> ወይም <code>playwright</code> አስጀምረው።",
+        )
+        return
+    await safe_reply(update, "🚀 <i>Google Colab-ን ከፍቼ Run all እየተጫንኩ ነው...</i>")
+    try:
+        res = await asyncio.to_thread(open_colab_with_cookies, None, "cookies.json", True, last_job_id or "")
+        await send_screenshot(update, res.get("screenshot", ""), res.get("reason", "Colab Run all"))
+    except Exception as exc:
+        await safe_reply(update, f"❌ <b>Colab Run all error</b>\n<pre>{esc(format_error(exc, 'runall'))}</pre>")
+
+
 async def cmd_shot(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
@@ -814,6 +833,7 @@ async def main() -> None:
     app.add_handler(CommandHandler("api_models", cmd_api_models))
     app.add_handler(CommandHandler("set_models", cmd_set_models))
     app.add_handler(CommandHandler("run", cmd_run))
+    app.add_handler(CommandHandler("runall", cmd_runall))
     app.add_handler(CommandHandler("shot", cmd_shot))
     app.add_handler(CommandHandler("update", cmd_update))
     app.add_handler(CommandHandler("status", cmd_status))
@@ -846,6 +866,7 @@ async def main() -> None:
                 BotCommand("api_models", "ቀጥታ API ሞዴሎች"),
                 BotCommand("set_models", "ሞዴሎችን ቀይር"),
                 BotCommand("run", "Colab ሥራ ጀምር"),
+                BotCommand("runall", "Colab ላይ Run all ተጫን"),
                 BotCommand("shot", "የ Colab screenshot"),
                 BotCommand("update", "GitHub ለውጥ አዘምን"),
                 BotCommand("status", "የ Job ሁኔታ"),

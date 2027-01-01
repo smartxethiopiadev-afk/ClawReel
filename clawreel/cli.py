@@ -307,6 +307,33 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
+def cmd_colab_run(_args: argparse.Namespace) -> int:
+    if BRIDGE_MODE == "drive-queue":
+        print("ERROR: Bridge mode is drive-queue (Chromium not installed). Launch workflow with bridge_mode=hybrid.", file=sys.stderr)
+        return 1
+    st = load_state()
+    job_id = st.get("last_job_id", "")
+    try:
+        res = open_colab_with_cookies(None, "cookies.json", True, job_id)
+        sent_photo = send_telegram_photo(res.get("screenshot", ""), res.get("reason", "Colab Run all"))
+        res["screenshotSentToTelegram"] = sent_photo
+        if res.get("ok"):
+            send_telegram_text(
+                "🚀 <b>OpenClaw Colab ላይ Run all ተጭኗል!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"🆔 Job · <code>{job_id or 'listener'}</code>\n"
+                f"⚡ Actions · <code>{', '.join(res.get('actions') or ['Control+F9'])}</code>"
+            )
+        else:
+            send_telegram_text(f"⚠️ <b>Colab Run all Error</b>\n<pre>{str(res.get('reason', 'Unknown error'))[:1200]}</pre>")
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        err = record_error(exc, "colab-run")
+        send_telegram_text(f"❌ <b>Colab Run all Exception</b>\n<pre>{err[:1200]}</pre>")
+        return 1
+
+
 def cmd_shot(_args: argparse.Namespace) -> int:
     if BRIDGE_MODE == "drive-queue":
         print("ERROR: Bridge mode is drive-queue (Chromium not installed). Launch with hybrid or playwright.", file=sys.stderr)
@@ -405,6 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--quality", default="", help="Optional preset: turbo, fast-real, ultra-real")
     p_run.set_defaults(func=cmd_run)
 
+    sub.add_parser("colab-run", help="Open Colab via cookie and trigger Runtime -> Run all automatically").set_defaults(func=cmd_colab_run)
     sub.add_parser("shot", help="Capture live Colab screenshot and send to Telegram").set_defaults(func=cmd_shot)
     sub.add_parser("status", help="Show active job, model queue, and uptime").set_defaults(func=cmd_status)
     sub.add_parser("update", help="Check GitHub for new changes and apply safely").set_defaults(func=cmd_update)
