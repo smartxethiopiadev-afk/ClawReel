@@ -17,10 +17,11 @@ from pathlib import Path
 
 import requests
 
+from clawreel.aistudio_cookie_bridge import open_aistudio_with_cookies
 from clawreel.colab_cookie_bridge import open_colab_with_cookies
 from clawreel.director import QUALITY_PRESETS, generate_package, list_live_api_models
 from clawreel.drive_queue import DriveQueue
-from clawreel.model_router import ModelRouter
+from clawreel.model_router import VALID_AI_MODES, ModelRouter
 
 STOP_FLAG = Path(".clawreel_stop")
 RELOAD_FLAG = Path(".clawreel_reload")
@@ -195,6 +196,34 @@ def cmd_quality(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ai_mode(args: argparse.Namespace) -> int:
+    st = load_state()
+    if args.mode:
+        mode = args.mode.strip().lower()
+        if mode not in VALID_AI_MODES:
+            print(f"ERROR: Invalid ai_mode '{mode}'. Choose: {', '.join(VALID_AI_MODES)}", file=sys.stderr)
+            return 1
+        st["ai_mode"] = mode
+        save_state(st)
+    current = st.get("ai_mode") or os.environ.get("CLAWREEL_AI_MODE") or (
+        "cookie-first" if os.environ.get("CLAWREEL_AISTUDIO_COOKIE_MODE", "false").lower() == "true" else "api-first"
+    )
+    print(json.dumps({"aiMode": current, "available": list(VALID_AI_MODES)}, indent=2))
+    return 0
+
+
+def cmd_aistudio_shot(_args: argparse.Namespace) -> int:
+    try:
+        res = open_aistudio_with_cookies(prompt=None, cookies_path="cookies.json")
+        sent_photo = send_telegram_photo(res.get("screenshot", ""), res.get("reason", "AI Studio screenshot"))
+        res["screenshotSentToTelegram"] = sent_photo
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        record_error(exc, "aistudio-shot")
+        return 1
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     topic = args.topic.strip()
     if not topic:
@@ -203,13 +232,25 @@ def cmd_generate(args: argparse.Namespace) -> int:
     st = load_state()
     router = get_router(st)
     preset = getattr(args, "quality", "") or st.get("quality_preset")
+    ai_mode = st.get("ai_mode") or None
     notes: list[str] = []
 
     def on_fallback(failed: str, nxt: str, err: str) -> None:
         notes.append(f"Rotated: {failed} failed ({err[:90]}) -> trying {nxt}")
 
     try:
-        pkg = generate_package(topic, router, on_fallback=on_fallback, quality_preset=preset or None)
+        pkg = generate_package(
+            topic,
+            router,
+            on_fallback=on_fallback,
+            quality_preset=preset or None,
+            ai_mode=ai_mode,
+        )
+        if router.last_aistudio_screenshot:
+            send_telegram_photo(
+                router.last_aistudio_screenshot,
+                f"AI Studio status ({pkg.get('modelUsed')})",
+            )
         st["pending_package"] = pkg
         st["models"] = router.models
         st["active_index"] = router.active_index
@@ -240,6 +281,11 @@ def cmd_generate(args: argparse.Namespace) -> int:
         }, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
+        if router.last_aistudio_screenshot:
+            send_telegram_photo(
+                router.last_aistudio_screenshot,
+                "AI Studio screenshot (cookie diagnostic)",
+            )
         err = record_error(exc, "generate")
         send_telegram_text(f"❌ <b>Generation Error</b>\n<pre>{err[:1200]}</pre>")
         return 1
@@ -381,6 +427,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_qual = sub.add_parser("quality", help="View or set render speed/realism preset (turbo, fast-real, ultra-real)")
     p_qual.add_argument("preset", nargs="?", default="", help="Preset name")
     p_qual.set_defaults(func=cmd_quality)
+
+    p_aim = sub.add_parser("ai-mode", help="Switch AI generation mode (cookie-first, api-first, api-only)")
+    p_aim.add_argument("mode", nargs="?", default="", help="Mode name")
+    p_aim.set_defaults(func=cmd_ai_mode)
+
+    sub.add_parser("aistudio-shot", help="Test opening AI Studio with cookies.json and send screenshot").set_defaults(func=cmd_aistudio_shot)
 
     p_gen = sub.add_parser("generate", help="Generate Script + Blender bpy + Edit Plan")
     p_gen.add_argument("--topic", required=True, help="Video topic")

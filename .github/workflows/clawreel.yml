@@ -26,6 +26,11 @@ on:
           - fast-real
           - ultra-real
           - turbo
+      aistudio_cookie_mode:
+        description: "Try AI Studio web via cookies.json first (auto-falls back to API)"
+        required: false
+        type: boolean
+        default: true
       agent_runtime:
         description: "Agent runtime (openclaw runs Telegram + video skill)"
         required: true
@@ -48,6 +53,7 @@ on:
 permissions:
   contents: read
   actions: write
+  models: read
 
 concurrency:
   group: clawreel-telegram-bot
@@ -71,6 +77,11 @@ jobs:
       CLAWREEL_MODEL_NAMES: ${{ github.event.inputs.model_names }}
       CLAWREEL_BRIDGE_MODE: ${{ github.event.inputs.bridge_mode }}
       CLAWREEL_QUALITY_PRESET: ${{ github.event.inputs.quality_preset }}
+      CLAWREEL_AISTUDIO_COOKIE_MODE: ${{ github.event.inputs.aistudio_cookie_mode }}
+      CLAWREEL_AI_MODE: ${{ github.event.inputs.aistudio_cookie_mode == 'true' && 'cookie-first' || 'api-first' }}
+      CLAWREEL_GITHUB_MODELS: "true"
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       CLAWREEL_AGENT_RUNTIME: ${{ github.event.inputs.agent_runtime }}
       CLAWREEL_AUTO_RESTART: ${{ github.event.inputs.auto_restart }}
       CLAWREEL_AUTO_UPDATE: ${{ github.event.inputs.auto_update }}
@@ -122,8 +133,8 @@ jobs:
           npm install -g openclaw
           openclaw --version
 
-      - name: Install Playwright Chromium for Colab Cookie Bridge
-        if: ${{ github.event.inputs.bridge_mode != 'drive-queue' }}
+      - name: Install Playwright Chromium for Cookie Bridge (Colab / AI Studio)
+        if: ${{ github.event.inputs.bridge_mode != 'drive-queue' || github.event.inputs.aistudio_cookie_mode == 'true' }}
         run: playwright install chromium --with-deps
 
       - name: Decode Colab cookies.json from GitHub Secret
@@ -209,6 +220,7 @@ jobs:
             -f model_names="$CLAWREEL_MODEL_NAMES" \
             -f bridge_mode="$CLAWREEL_BRIDGE_MODE" \
             -f quality_preset="$CLAWREEL_QUALITY_PRESET" \
+            -f aistudio_cookie_mode="$CLAWREEL_AISTUDIO_COOKIE_MODE" \
             -f agent_runtime="$CLAWREEL_AGENT_RUNTIME" \
             -f auto_restart="true" \
             -f auto_update="$CLAWREEL_AUTO_UPDATE"
