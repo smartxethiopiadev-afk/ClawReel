@@ -14,6 +14,7 @@ This script makes OpenClaw the REAL Telegram agent & orchestrator:
 from __future__ import annotations
 
 import collections
+import html
 import json
 import os
 import secrets
@@ -65,6 +66,22 @@ def log(msg: str) -> None:
     print(f"[OpenClaw-Boot] {msg}", flush=True)
 
 
+def esc(value: object) -> str:
+    return html.escape(str(value), quote=False)
+
+
+def format_files_html(files: list[str], limit: int = 8) -> str:
+    if not files:
+        return "  └ <code>updates</code>"
+    shown = files[:limit]
+    lines = [f"  ├ <code>{esc(f)}</code>" for f in shown[:-1]]
+    lines.append(f"  └ <code>{esc(shown[-1])}</code>")
+    extra = len(files) - len(shown)
+    if extra > 0:
+        lines.append(f"  <i>+ {extra} ተጨማሪ ፋይል</i>")
+    return "\n".join(lines)
+
+
 def run_cmd(args: list[str], timeout: int = 60, env: dict | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
 
@@ -108,28 +125,43 @@ def active_models() -> list[str]:
     return parse_model_names(os.environ.get("CLAWREEL_MODEL_NAMES", ""))
 
 
-def telegram_direct_send(text: str) -> tuple[bool, str]:
-    """Direct Telegram Bot API notifier (never swallows errors!)."""
+def telegram_direct_send(text: str, html_mode: bool = True) -> tuple[bool, str]:
+    """Direct Telegram Bot API notifier with crisp HTML cards (never swallows errors!)."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False, "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID missing"
     if not TELEGRAM_CHAT_ID.lstrip("-").isdigit():
         return False, "TELEGRAM_CHAT_ID must be numeric (not @username)"
+    payload: dict = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text[:3900],
+        "disable_web_page_preview": True,
+    }
+    if html_mode:
+        payload["parse_mode"] = "HTML"
     try:
         resp = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": text[:3900]},
+            json=payload,
             timeout=20,
         )
         if resp.ok:
             return True, "ok"
+        if html_mode and resp.status_code == 400:
+            return telegram_direct_send(text, html_mode=False)
         return False, f"HTTP {resp.status_code}: {resp.text[:250]}"
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
 
 
-def notify_user(text: str, use_openclaw: bool = True) -> None:
-    """Sends a Telegram message via OpenClaw CLI first, then direct Bot API fallback."""
-    if use_openclaw and TELEGRAM_CHAT_ID and TELEGRAM_CHAT_ID.lstrip("-").isdigit():
+def notify_user(text: str, use_openclaw: bool = False) -> None:
+    """Sends a formatted Telegram HTML card via Bot API (or plain text via OpenClaw CLI)."""
+    if not use_openclaw:
+        ok, detail = telegram_direct_send(text, html_mode=True)
+        if ok:
+            return
+        log(f"TELEGRAM HTML NOTIFY WARNING: {detail}")
+
+    if TELEGRAM_CHAT_ID and TELEGRAM_CHAT_ID.lstrip("-").isdigit():
         env = os.environ.copy()
         env["OPENCLAW_GATEWAY_TOKEN"] = gateway_token
         try:
@@ -149,7 +181,7 @@ def notify_user(text: str, use_openclaw: bool = True) -> None:
         except Exception as exc:
             log(f"openclaw message send exception: {exc}")
 
-    ok, detail = telegram_direct_send(text)
+    ok, detail = telegram_direct_send(text, html_mode=True)
     if not ok:
         log(f"TELEGRAM NOTIFY FAILED: {detail}")
 
@@ -263,7 +295,8 @@ def write_openclaw_config_and_workspace() -> None:
     soul_text = f"""# ClawReel OpenClaw Agent (SOUL)
 
 You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D YouTube videos from Telegram.
-- Always respond in friendly, clear **Amharic** (keep commands/paths/model IDs/errors in English).
+- Always respond in friendly, clean, phone-friendly **Amharic** (keep commands/paths/model IDs/errors in English).
+- Format every Telegram reply neatly with short sections, clean bullets (`├` / `└` or `•`), monospace backticks around filenames/paths/commands (so `.md` names never become fake hyperlinks), and a clear divider (`━━━━━━━━━━━━━━━━━━━━`) between header and details.
 - Whenever an error happens, **never hide it** — show the exact error message and one clear next step.
 - Repo root path is `{REPO_ROOT}`.
 - To generate videos, trigger Google Drive/Colab rendering, capture screenshots, check diagnostics, update from GitHub, or stop the GitHub Action, **always use the `exec` tool** with the `clawreel-video` skill commands:
@@ -284,28 +317,32 @@ You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D 
 def build_greeting_text(reloaded_from: str = "", changed_files: list[str] | None = None) -> str:
     models = active_models()
     if reloaded_from:
-        files_str = ", ".join((changed_files or [])[:6]) or "updates"
         return (
-            f"ሰላም! OpenClaw + ClawReel ሳይቋረጥ በአዲሱ ኮድ ({reloaded_from} → {current_commit_short()}) "
-            f"ተዘምኖ ተመልሷል!\n"
-            f"ፋይሎች: {files_str}\n"
-            f"Active Model: {models[0] if models else 'None'} | Uptime: {uptime_text()}"
+            "✅ <b>OpenClaw + ClawReel ሳይቋረጥ ተዘምኗል!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🏷 <code>{esc(reloaded_from)}</code> → <code>{esc(current_commit_short())}</code>\n"
+            f"📁 <b>የተቀየሩ ፋይሎች</b>\n{format_files_html(changed_files or [])}\n\n"
+            f"🧠 <b>Model</b> · <code>{esc(models[0] if models else 'None')}</code>\n"
+            f"⏱ <b>Uptime</b> · <code>{esc(uptime_text())}</code>"
         )
+    auto_badge = f"ON ({UPDATE_CHECK_SEC}s)" if AUTO_UPDATE_ENABLED else "OFF"
     return (
-        "ሰላም! እንኳን በደህና መጣህ — OpenClaw + ClawReel ዝግጁ ነው!\n\n"
-        f"Bot: @{bot_username or 'clawreel'}\n"
-        f"Version: {current_commit_short()}\n"
-        f"Primary Model: {models[0] if models else 'None (ሞዴል አስገባ)'}\n"
-        f"Fallbacks: {', '.join(models[1:]) or 'None'}\n"
-        f"Bridge Mode: {BRIDGE_MODE}\n"
-        f"Auto-Update: {'ON' if AUTO_UPDATE_ENABLED else 'OFF'} (every {UPDATE_CHECK_SEC}s)\n"
-        f"Uptime: {uptime_text()}\n\n"
-        "በአማርኛ ወይም በእንግሊዝኛ ቀጥታ ጻፍልኝ — OpenClaw እራሱ video ያዘጋጃል፣ Colab/Drive run ያደርጋል:\n"
-        "• «ስለ ኢትዮጵያ ታሪክ video ፍጠርና run አርግ»\n"
-        "• «status / diag አሳየኝ»\n"
-        "• «Colab screenshot አምጣ»\n"
-        "• «update አርግ»\n"
-        "• «stop / አቁም»"
+        "🎬 <b>OpenClaw + ClawReel ዝግጁ ነው!</b>\n"
+        "<i>ሰላም! እንኳን በደህና መጣህ 👋</i>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🤖 <b>Bot</b> · <code>@{esc(bot_username or 'clawreel')}</code>\n"
+        f"🏷 <b>Version</b> · <code>{esc(current_commit_short())}</code>\n"
+        f"🧠 <b>Primary</b> · <code>{esc(models[0] if models else 'None')}</code>\n"
+        f"🔀 <b>Fallbacks</b> · <code>{esc(', '.join(models[1:]) or 'None')}</code>\n"
+        f"🌉 <b>Bridge</b> · <code>{esc(BRIDGE_MODE)}</code>\n"
+        f"🔄 <b>Auto-Update</b> · <code>{esc(auto_badge)}</code>\n"
+        f"⏱ <b>Uptime</b> · <code>{esc(uptime_text())}</code>\n\n"
+        "💬 <b>በቀጥታ ጻፍልኝ፦</b>\n"
+        "  ├ «ስለ ኢትዮጵያ ታሪክ video ፍጠርና run አርግ»\n"
+        "  ├ «status / diag አሳየኝ»\n"
+        "  ├ «Colab screenshot አምጣ»\n"
+        "  ├ «update አርግ»\n"
+        "  └ «stop / አቁም»"
     )
 
 
@@ -460,14 +497,18 @@ def run_openclaw_gateway_loop() -> int:
         # Send warm greeting shortly after gateway starts successfully
         if not greeting_sent and time.time() - boot_time >= 8 and proc.poll() is None:
             greeting_sent = True
-            notify_user(build_greeting_text(reloaded_from, reloaded_files), use_openclaw=True)
+            notify_user(build_greeting_text(reloaded_from, reloaded_files), use_openclaw=False)
 
         # Clean stop requested via OpenClaw / Telegram (`clawreel.cli stop`)
         if STOP_FLAG.exists():
             log("STOP flag detected — shutting down OpenClaw Gateway cleanly.")
             stop_process(proc)
             notify_user(
-                f"ደህና ሁን! OpenClaw + ClawReel GitHub Action በንጽሕና ቆሟል (Uptime: {uptime_text()})። Auto-restart ተዘግቷል።",
+                "👋 <b>ደህና ሁን!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "OpenClaw + ClawReel GitHub Action በንጽሕና ቆሟል።\n"
+                f"⏱ <b>Total Uptime</b> · <code>{esc(uptime_text())}</code>\n"
+                "🔒 Auto-restart ተዘግቷል።",
                 use_openclaw=False,
             )
             return 0
@@ -482,7 +523,8 @@ def run_openclaw_gateway_loop() -> int:
         if time.time() - ACTION_START_EPOCH >= MAX_RUNTIME_SEC:
             log("340m runtime limit reached — handing off to fresh GitHub Action run.")
             notify_user(
-                "የ 6 ሰዓት GitHub ገደብ ደርሷል — OpenClaw ሳይቋረጥ ወደ አዲስ run እያስተላለፍኩ ነው...",
+                "⏳ <b>የ 6 ሰዓት GitHub ገደብ ደርሷል</b>\n"
+                "<i>OpenClaw ሳይቋረጥ ወደ አዲስ run እያስተላለፍኩ ነው...</i>",
                 use_openclaw=False,
             )
             stop_process(proc)
@@ -495,7 +537,7 @@ def run_openclaw_gateway_loop() -> int:
                 res = check_and_apply_git_update(force=False)
                 if res.get("error"):
                     log(f"Auto-Update rollback: {res['error']}")
-                    notify_user(f"⚠️ Auto-Update rollback:\n{res['error']}", use_openclaw=False)
+                    notify_user(f"⚠️ <b>Auto-Update Rollback</b>\n<pre>{esc(res['error'])}</pre>", use_openclaw=False)
                 elif res.get("updated"):
                     changed = res.get("changed_files", [])
                     log(f"New GitHub commit applied: {res['old_sha']} -> {res['new_sha']} ({changed})")
@@ -518,9 +560,14 @@ def run_openclaw_gateway_loop() -> int:
                 recent_lines.append(ln)
                 print(f"[OpenClaw] {ln}", flush=True)
             tail = "\n".join(list(recent_lines)[-18:]) or "(no output)"
-            err_msg = f"❌ OpenClaw Gateway stopped unexpectedly (exit code {rc}):\n{tail[-2500:]}"
-            log(err_msg)
-            notify_user(err_msg, use_openclaw=False)
+            err_plain = f"OpenClaw Gateway stopped unexpectedly (exit code {rc}):\n{tail[-2500:]}"
+            log(err_plain)
+            notify_user(
+                f"❌ <b>OpenClaw Gateway stopped (exit {esc(rc)})</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"<pre>{esc(tail[-2500:])}</pre>",
+                use_openclaw=False,
+            )
             return rc if rc != 0 else 1
 
         time.sleep(0.5)

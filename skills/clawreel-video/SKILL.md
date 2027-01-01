@@ -67,6 +67,7 @@ python -u -m clawreel.cli update
 python -u -m clawreel.cli stop
 ```
 
-## Error Reporting Rules
+## Formatting & Error Reporting Rules
+- Format Telegram replies cleanly for mobile screens: short bold title, `━━━━━━━━━━━━━━━━━━━━` divider, neat `├`/`└` or `•` bullets, and backticks around file names/paths/commands (so `README.md` or `SKILL.md` never turn into fake hyperlinks).
 - If ANY command returns a non-zero exit code or prints `ERROR:` / `driveError` / `playwright.ok: false`, **always show the exact error message to the user** plus one short Amharic step to fix it.
 - Never hide errors or pretend a render started if it failed.

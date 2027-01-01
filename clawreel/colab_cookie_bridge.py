@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
-
-from playwright.sync_api import sync_playwright
 
 CAPTCHA_SIGNALS = (
     "recaptcha",
@@ -16,6 +15,67 @@ CAPTCHA_SIGNALS = (
     "unusual traffic",
     "sign in to continue",
 )
+
+VALID_SAMESITE = {
+    "strict": "Strict",
+    "lax": "Lax",
+    "none": "None",
+    "no_restriction": "None",
+    "unspecified": "Lax",
+    "default": "Lax",
+}
+
+
+def normalize_cookies_for_playwright(raw_data: object) -> list[dict]:
+    """Converts Firefox/Chrome Cookie-Editor exports into strict Playwright cookies."""
+    if isinstance(raw_data, dict) and isinstance(raw_data.get("cookies"), list):
+        items = raw_data["cookies"]
+    elif isinstance(raw_data, list):
+        items = raw_data
+    else:
+        raise ValueError("cookies.json must be a JSON array (or object with 'cookies' list).")
+
+    cleaned: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip()
+        value = str(item.get("value", ""))
+        domain = str(item.get("domain", "")).strip()
+        url = str(item.get("url", "")).strip()
+        if not name or (not domain and not url):
+            continue
+
+        raw_ss = str(item.get("sameSite") or "").strip().lower()
+        same_site = VALID_SAMESITE.get(raw_ss, "Lax")
+        secure = bool(item.get("secure", False))
+        # Chromium/Playwright requires Secure=True whenever SameSite=None
+        if same_site == "None":
+            secure = True
+
+        cookie: dict = {
+            "name": name,
+            "value": value,
+            "path": str(item.get("path") or "/"),
+            "httpOnly": bool(item.get("httpOnly", False)),
+            "secure": secure,
+            "sameSite": same_site,
+        }
+        if url and not domain:
+            cookie["url"] = url
+        else:
+            cookie["domain"] = domain
+
+        exp = item.get("expires", item.get("expirationDate"))
+        if isinstance(exp, (int, float)) and not item.get("session", False):
+            if math.isfinite(exp) and exp > 0:
+                cookie["expires"] = int(exp)
+
+        cleaned.append(cookie)
+
+    if not cleaned:
+        raise ValueError("No valid cookies found inside cookies.json.")
+    return cleaned
 
 
 def open_colab_with_cookies(
@@ -37,7 +97,10 @@ def open_colab_with_cookies(
             "screenshot": "",
         }
 
-    cookies = json.loads(cookie_file.read_text(encoding="utf-8"))
+    raw_cookies = json.loads(cookie_file.read_text(encoding="utf-8"))
+    cookies = normalize_cookies_for_playwright(raw_cookies)
+
+    from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -69,9 +132,9 @@ def open_colab_with_cookies(
             return {
                 "ok": True,
                 "reason": (
-                    f"Opened Colab via cookie & pressed Run all for {job_id}"
+                    f"Opened Colab via cookie ({len(cookies)} cookies) & pressed Run all for {job_id}"
                     if trigger_run_all
-                    else "Captured live Colab screenshot"
+                    else f"Captured live Colab screenshot ({len(cookies)} cookies)"
                 ),
                 "screenshot": screenshot_path,
             }
