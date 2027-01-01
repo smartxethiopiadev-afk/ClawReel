@@ -1,4 +1,4 @@
-"""ClawReel Director — Generates YouTube Script, Blender bpy code, and Edit Plan."""
+"""ClawReel Director — Generates Cinematic YouTube Script, Blender 4.2 bpy code, and Edit Plan."""
 
 from __future__ import annotations
 
@@ -47,23 +47,38 @@ def generate_package(
     total_frames = max(60, duration_sec * fps)
 
     prompt = f"""
-You are ClawReel Director for a headless Blender 3D + faster-whisper + FFmpeg NVENC YouTube pipeline.
+You are ClawReel Director for a headless Blender 4.2 + edge-tts + faster-whisper + FFmpeg NVENC YouTube 3D pipeline on Google Colab T4 GPU.
 Create a complete JSON production package for:
 
 Topic: {topic}
-Narration Language: {narration_lang}
+Narration Language: {narration_lang} (write engaging, natural, viral storytelling narration in {narration_lang})
 Duration: {duration_sec}s ({total_frames} frames @ {fps}fps)
 Resolution: {width}x{height} ({aspect_ratio})
-Render Engine: {render_engine}
+Preferred Engine: {render_engine}
 TTS Engine: {tts_engine}
 Whisper Model: {whisper_model}
+
+STRICT BLENDER 4.2 SCRIPT REQUIREMENTS (CRITICAL — DO NOT BREAK):
+1. Clear default objects at start (`bpy.ops.wm.read_factory_settings(use_empty=True)`).
+2. Set `scene.render.resolution_x = {width}`, `resolution_y = {height}`, `fps = {fps}`, `frame_start = 1`, `frame_end = {total_frames}`.
+3. Engine selection MUST be Blender 4.2 safe:
+   - Use `'BLENDER_EEVEE_NEXT'` if `'BLENDER_EEVEE_NEXT'` is valid, otherwise `'CYCLES'` (never `'BLENDER_EEVEE'` or `'use_bloom'` which changed in 4.2!).
+   - If using `CYCLES`, set `scene.cycles.samples = 24`, `scene.cycles.use_denoising = True`.
+4. Output directly to `/content/render_output/scene.mp4`:
+   `scene.render.image_settings.file_format = 'FFMPEG'`, `scene.render.ffmpeg.format = 'MPEG4'`, `scene.render.ffmpeg.codec = 'H264'`, `scene.render.ffmpeg.constant_rate_factor = 'MEDIUM'`, `scene.render.filepath = '/content/render_output/scene.mp4'`.
+5. CINEMATIC VISUAL QUALITY (NO BORING DEFAULT CUBES):
+   - Build rich multi-part procedural 3D models matching the topic (e.g. articulated cyclist, spinning spoked wheels, buildings, streetlights, trees, road markings, mountains/sky) using smooth modifiers, bevels, and distinct PBR materials.
+   - Use Blender 4.2 Principled BSDF socket names ONLY (`'Base Color'`, `'Metallic'`, `'Roughness'`, `'Emission Color'`, `'Emission Strength'` — NEVER old 3.x `'Subsurface'` or `'Specular'` or `'Transmission'`).
+   - Add procedural World sky/sunset gradient (`ShaderNodeTexSky` or `ColorRamp` on World background) + 3-point lighting (warm Key Sun, cool Rim Area light, soft Fill) + Depth of Field on Camera (`camera.data.dof.use_dof = True`) tracking the main subject via `TRACK_TO` constraint!
+   - Animate smooth camera tracking/orbiting + continuous hero motion (e.g. spinning wheels, moving character, passing scenery) across all `{total_frames}` frames with smooth Bezier interpolation.
+   - End the script by calling `os.makedirs('/content/render_output', exist_ok=True)` and `bpy.ops.render.render(animation=True)`.
 
 Return JSON with keys:
 - title (string)
 - hook (string)
 - estimatedRenderMinutes (number)
 - scenes (array of {{sceneNumber, title, startSec, endSec, narration, visualDirection, cameraMove, captionOverlay}})
-- blenderScript (self-contained headless Blender 4.x bpy Python script outputting /content/render_output/scene.mp4)
+- blenderScript (complete self-contained headless Blender 4.2 bpy Python script)
 - editPlan ({{aspectRatio, resolution, fps, transitions, subtitleStyle, musicMood, ffmpegCommandHint, estimatedFileSizeMb, deliveryChannel}})
 """
 
