@@ -288,7 +288,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         result["driveError"] = err
         send_telegram_text(f"⚠️ <b>Drive Queue Error</b>\n<pre>{err[:1400]}</pre>")
 
-    if BRIDGE_MODE in ("hybrid", "playwright"):
+    has_colab_creds = bool(
+        os.environ.get("COLAB_NOTEBOOK_URL", "").strip()
+        and (Path("cookies.json").exists() or os.environ.get("COLAB_COOKIES_B64", "").strip())
+    )
+    if BRIDGE_MODE in ("hybrid", "playwright") or has_colab_creds:
         try:
             res = open_colab_with_cookies(None, "cookies.json", True, result.get("jobId", ""))
             result["playwright"] = res
@@ -301,16 +305,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             result["ok"] = bool(result.get("driveQueued"))
     else:
         result["ok"] = bool(result.get("driveQueued"))
-        result["note"] = "Fast drive-queue active: Colab T4 GPU picks up the job automatically within 5s."
+        result["note"] = "Fast drive-queue active: set COLAB_NOTEBOOK_URL & COLAB_COOKIES_B64 for automatic Run all."
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["ok"] else 1
 
 
 def cmd_colab_run(_args: argparse.Namespace) -> int:
-    if BRIDGE_MODE == "drive-queue":
-        print("ERROR: Bridge mode is drive-queue (Chromium not installed). Launch workflow with bridge_mode=hybrid.", file=sys.stderr)
-        return 1
     st = load_state()
     job_id = st.get("last_job_id", "")
     try:
@@ -335,9 +336,6 @@ def cmd_colab_run(_args: argparse.Namespace) -> int:
 
 
 def cmd_shot(_args: argparse.Namespace) -> int:
-    if BRIDGE_MODE == "drive-queue":
-        print("ERROR: Bridge mode is drive-queue (Chromium not installed). Launch with hybrid or playwright.", file=sys.stderr)
-        return 1
     try:
         res = open_colab_with_cookies(None, "cookies.json", False, "")
         sent_photo = send_telegram_photo(res.get("screenshot", ""), res.get("reason", "Colab screenshot"))

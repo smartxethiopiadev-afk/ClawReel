@@ -162,6 +162,48 @@ def _trigger_colab_run_all(page: object, actions: list[str]) -> None:
         _click_dialog_buttons(page, actions)
 
 
+def _install_chromium_if_missing() -> tuple[bool, str]:
+    """Installs Playwright Chromium on-demand if the runner booted in drive-queue mode."""
+    import subprocess
+    import sys
+
+    commands = (
+        [sys.executable, "-m", "playwright", "install", "chromium", "--with-deps"],
+        [sys.executable, "-m", "playwright", "install", "chromium"],
+    )
+    last_err = ""
+    for cmd in commands:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+            if proc.returncode == 0:
+                return True, "installed"
+            last_err = (proc.stderr or proc.stdout or "").strip()[-400:]
+        except Exception as exc:
+            last_err = str(exc)
+    return False, last_err or "Failed to install Chromium."
+
+
+def _launch_chromium(p: object) -> object:
+    launch_kwargs = {
+        "headless": True,
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+        ],
+    }
+    try:
+        return p.chromium.launch(**launch_kwargs)
+    except Exception as exc:
+        err_lower = str(exc).lower()
+        if "executable doesn't exist" in err_lower or "please run the following command" in err_lower:
+            ok, detail = _install_chromium_if_missing()
+            if not ok:
+                raise RuntimeError(f"Chromium auto-install failed: {detail}") from exc
+            return p.chromium.launch(**launch_kwargs)
+        raise
+
+
 def open_colab_with_cookies(
     notebook_url: str | None = None,
     cookies_path: str = "cookies.json",
@@ -185,14 +227,10 @@ def open_colab_with_cookies(
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-            ],
-        )
+        try:
+            browser = _launch_chromium(p)
+        except Exception as exc:
+            return {"ok": False, "reason": str(exc), "screenshot": ""}
         context = browser.new_context(
             viewport={"width": 1366, "height": 900},
             user_agent=(

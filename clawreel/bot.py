@@ -533,15 +533,7 @@ async def cmd_set_models(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
 async def cmd_runall(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
-    if BRIDGE_MODE == "drive-queue":
-        await safe_reply(
-            update,
-            "⚠️ <b>Run all በዚህ mode አይሰራም</b>\n"
-            "አሁን <code>drive-queue</code> mode ላይ ነህ (Chromium አልተጫነም)።\n"
-            "በ <code>hybrid</code> ወይም <code>playwright</code> አስጀምረው።",
-        )
-        return
-    await safe_reply(update, "🚀 <i>Google Colab-ን ከፍቼ Run all እየተጫንኩ ነው...</i>")
+    await safe_reply(update, "🚀 <i>Google Colab-ን ከፍቼ Run all እየተጫንኩ ነው... (Chromium ከሌለ በራሱ ይጫናል)</i>")
     try:
         res = await asyncio.to_thread(open_colab_with_cookies, None, "cookies.json", True, last_job_id or "")
         await send_screenshot(update, res.get("screenshot", ""), res.get("reason", "Colab Run all"))
@@ -551,14 +543,6 @@ async def cmd_runall(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_shot(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
-        return
-    if BRIDGE_MODE == "drive-queue":
-        await safe_reply(
-            update,
-            "⚠️ <b>Screenshot በዚህ mode አይሰራም</b>\n"
-            "አሁን <code>drive-queue</code> mode ላይ ነህ (Chromium አልተጫነም)።\n"
-            "በ <code>hybrid</code> ወይም <code>playwright</code> አስጀምረው።",
-        )
         return
     await safe_reply(update, "📸 <i>Google Colab-ን በ cookie ከፍቼ screenshot በማምጣት ላይ ነኝ...</i>")
     try:
@@ -648,7 +632,11 @@ async def cmd_run(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as exc:
         await safe_reply(update, f"⚠️ <b>Drive enqueue error</b>\n<pre>{esc(format_error(exc, 'drive_enqueue'))}</pre>")
 
-    if BRIDGE_MODE in ("hybrid", "playwright"):
+    has_colab_creds = bool(
+        os.environ.get("COLAB_NOTEBOOK_URL", "").strip()
+        and (Path("cookies.json").exists() or os.environ.get("COLAB_COOKIES_B64", "").strip())
+    )
+    if BRIDGE_MODE in ("hybrid", "playwright") or has_colab_creds:
         await safe_reply(update, "🚀 <i>Google Colab-ን በ Playwright + cookie እየከፈትኩ ነው...</i>")
         try:
             res = await asyncio.to_thread(
