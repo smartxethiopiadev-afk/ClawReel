@@ -313,8 +313,6 @@ You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D 
   - Diagnostics: `{py_bin} -u -m clawreel.cli diag`
   - Models: `{py_bin} -u -m clawreel.cli models` / `api-models` / `set-models "m1, m2"`
   - Quality preset: `{py_bin} -u -m clawreel.cli quality fast-real` (`turbo` | `fast-real` | `ultra-real`)
-  - AI source mode: `{py_bin} -u -m clawreel.cli ai-mode cookie-first` (`cookie-first` | `api-first` | `api-only`)
-  - AI Studio cookie test: `{py_bin} -u -m clawreel.cli aistudio-shot`
   - Self-update: `{py_bin} -u -m clawreel.cli update`
   - Stop Action: `{py_bin} -u -m clawreel.cli stop`
 """

@@ -89,7 +89,6 @@ def generate_package(
     router: ModelRouter,
     on_fallback: Callable[[str, str, str], None] | None = None,
     quality_preset: str | None = None,
-    ai_mode: str | None = None,
 ) -> dict:
     preset_name, cfg = resolve_quality_settings(quality_preset)
     tts_engine = os.environ.get("CLAWREEL_TTS_ENGINE", "edge-tts")
@@ -147,7 +146,7 @@ Return JSON with keys:
 - editPlan ({{aspectRatio, resolution, fps, transitions, subtitleStyle, musicMood, ffmpegCommandHint, estimatedFileSizeMb, deliveryChannel}})
 """
 
-    model_used, data = router.run_json(prompt, on_fallback=on_fallback, ai_mode=ai_mode)
+    model_used, data = router.run_json(prompt, on_fallback=on_fallback)
     data["modelUsed"] = model_used
     data["topic"] = topic
     data["qualityPreset"] = preset_name

@@ -56,13 +56,7 @@ python -u -m clawreel.cli quality
 python -u -m clawreel.cli quality fast-real
 ```
 
-### 8. Switch AI Source Mode (`cookie-first` dev vs `api-only` prod) or test AI Studio Cookie
-```bash
-python -u -m clawreel.cli ai-mode cookie-first
-python -u -m clawreel.cli aistudio-shot
-```
-
-### 9. Manage Gemini model fallback queue
+### 8. Manage Gemini model fallback queue
 ```bash
 python -u -m clawreel.cli models
 python -u -m clawreel.cli api-models

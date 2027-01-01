@@ -29,11 +29,10 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, Conflict, Forbidden, InvalidToken, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from clawreel.aistudio_cookie_bridge import open_aistudio_with_cookies
 from clawreel.colab_cookie_bridge import open_colab_with_cookies
 from clawreel.director import QUALITY_PRESETS, generate_package, list_live_api_models
 from clawreel.drive_queue import DriveQueue
-from clawreel.model_router import VALID_AI_MODES, ModelRouter
+from clawreel.model_router import ModelRouter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,13 +73,6 @@ bot_username: str = ""
 quality_preset: str = os.environ.get("CLAWREEL_QUALITY_PRESET", "fast-real").strip().lower()
 if quality_preset not in QUALITY_PRESETS:
     quality_preset = "fast-real"
-ai_mode: str = os.environ.get("CLAWREEL_AI_MODE", "").strip().lower()
-if ai_mode not in VALID_AI_MODES:
-    ai_mode = (
-        "cookie-first"
-        if os.environ.get("CLAWREEL_AISTUDIO_COOKIE_MODE", "false").lower() == "true"
-        else "api-first"
-    )
 stop_event = asyncio.Event()
 exit_code = 0
 
@@ -292,7 +284,6 @@ def save_state(reloaded_from: str = "", changed_files: list[str] | None = None) 
         "last_job_id": last_job_id,
         "pending_package": pending_package,
         "quality_preset": quality_preset,
-        "ai_mode": ai_mode,
     }
     if reloaded_from:
         payload["reloaded_from"] = reloaded_from
@@ -304,7 +295,7 @@ def save_state(reloaded_from: str = "", changed_files: list[str] | None = None) 
 
 
 def restore_state() -> None:
-    global last_job_id, pending_package, reloaded_info, quality_preset, ai_mode
+    global last_job_id, pending_package, reloaded_info, quality_preset
     if not STATE_FILE.exists():
         return
     try:
@@ -322,9 +313,6 @@ def restore_state() -> None:
         saved_q = str(data.get("quality_preset", "")).strip().lower()
         if saved_q in QUALITY_PRESETS:
             quality_preset = saved_q
-        saved_ai = str(data.get("ai_mode", "")).strip().lower()
-        if saved_ai in VALID_AI_MODES:
-            ai_mode = saved_ai
         if data.get("reloaded_from"):
             reloaded_info = {
                 "from": data["reloaded_from"],
@@ -419,7 +407,6 @@ def build_greeting_text(compact: bool = False) -> str:
         f"🧠 <b>Model</b> · <code>{esc(router.current_model or 'None')}</code>\n"
         f"🔀 <b>Queue</b> · <code>{esc(models_text)}</code>\n"
         f"🎞 <b>Quality</b> · <code>{esc(quality_preset)}</code>\n"
-        f"🍪 <b>AI Mode</b> · <code>{esc(ai_mode)}</code>\n"
         f"🌉 <b>Bridge</b> · <code>{esc(BRIDGE_MODE)}</code>\n"
         f"🔄 <b>Auto-Update</b> · <code>{esc(auto_badge)}</code>\n"
         f"⏱ <b>Uptime</b> · <code>{esc(uptime_text())}</code>"
@@ -431,8 +418,6 @@ def build_greeting_text(compact: bool = False) -> str:
         + "\n\n📋 <b>ትእዛዞች</b>\n"
         "  ├ /start — ሰላምታና መመሪያ\n"
         "  ├ /quality — ፍጥነት እና ጥራት ቀይር\n"
-        "  ├ /ai_mode — AI cookie / API ምረጥ\n"
-        "  ├ /aistudio_shot — AI Studio cookie ፈትሽ\n"
         "  ├ /diag — Secrets & ስህተት ፍተሻ\n"
         "  ├ /models — የ fallback ሞዴሎች\n"
         "  ├ /api_models — ቀጥታ API ሞዴሎች\n"
@@ -450,44 +435,6 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
     await safe_reply(update, build_greeting_text(compact=False))
-
-
-async def cmd_ai_mode(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    global ai_mode
-    if not await check_auth(update):
-        return
-    arg = " ".join(ctx.args).strip().lower()
-    if arg in VALID_AI_MODES:
-        ai_mode = arg
-        save_state()
-        await safe_reply(
-            update,
-            f"✅ <b>AI Generation Mode ተቀይሯል</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"🍪 <b>Mode</b> · <code>{esc(ai_mode)}</code>",
-        )
-        return
-    lines = "\n".join(
-        f"  • <code>{esc(m)}</code>{' ✅' if m == ai_mode else ''}" for m in VALID_AI_MODES
-    )
-    await safe_reply(
-        update,
-        "🍪 <b>AI Source Mode (Dev Cookie vs Prod API)</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"{lines}\n\n"
-        "💡 ለመቀየር:\n<code>/ai_mode cookie-first</code> ወይም <code>/ai_mode api-only</code>",
-    )
-
-
-async def cmd_aistudio_shot(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not await check_auth(update):
-        return
-    await safe_reply(update, "📸 <i>Google AI Studio-ን በ cookies.json እየከፈትኩ ነው...</i>")
-    try:
-        res = await asyncio.to_thread(open_aistudio_with_cookies, None, "cookies.json")
-        await send_screenshot(update, res.get("screenshot", ""), res.get("reason", "AI Studio check"))
-    except Exception as exc:
-        await safe_reply(update, f"❌ <b>AI Studio shot error</b>\n<pre>{esc(format_error(exc, 'aistudio_shot'))}</pre>")
 
 
 async def cmd_quality(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -745,14 +692,8 @@ async def handle_topic(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     try:
         pkg = await asyncio.to_thread(
-            generate_package, topic, router, on_fallback, quality_preset, ai_mode
+            generate_package, topic, router, on_fallback, quality_preset
         )
-        if router.last_aistudio_screenshot:
-            await send_screenshot(
-                update,
-                router.last_aistudio_screenshot,
-                f"AI Studio ({pkg.get('modelUsed', 'cookie')})",
-            )
         pending_package = pkg
         save_state()
         note_block = (
@@ -868,8 +809,6 @@ async def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("quality", cmd_quality))
-    app.add_handler(CommandHandler("ai_mode", cmd_ai_mode))
-    app.add_handler(CommandHandler("aistudio_shot", cmd_aistudio_shot))
     app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(CommandHandler("api_models", cmd_api_models))
@@ -902,8 +841,6 @@ async def main() -> None:
             [
                 BotCommand("start", "ሰላምታና መመሪያ"),
                 BotCommand("quality", "ፍጥነት እና ጥራት (turbo/fast-real/ultra-real)"),
-                BotCommand("ai_mode", "AI Source (cookie-first / api-first / api-only)"),
-                BotCommand("aistudio_shot", "AI Studio cookie screenshot"),
                 BotCommand("diag", "Secrets & ስህተት ፍተሻ"),
                 BotCommand("models", "የ fallback ሞዴሎች"),
                 BotCommand("api_models", "ቀጥታ API ሞዴሎች"),

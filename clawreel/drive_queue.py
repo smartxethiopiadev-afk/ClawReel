@@ -106,12 +106,15 @@ class DriveQueue:
 
     def enqueue(self, package: dict) -> str:
         job_id = f"job_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        repo_slug = os.environ.get("GITHUB_REPOSITORY", "").strip()
+        branch = os.environ.get("CLAWREEL_GIT_BRANCH", "main").strip() or "main"
         payload = {
             "job_id": job_id,
             "status": "pending",
             "created_at": datetime.now(timezone.utc).isoformat(),
             "package": package,
             "max_retries": int(os.environ.get("CLAWREEL_MAX_RETRIES", "3")),
+            **({"repo_url": f"https://github.com/{repo_slug}.git", "branch": branch} if repo_slug else {}),
         }
 
         if self.auth_mode == "webhook":

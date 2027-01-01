@@ -2,8 +2,8 @@
 
 Supports:
 1. Google Gemini API models (with strict 45s per-model timeout)
-2. Experimental `aistudio-cookie` bridge (`cookies.json` -> AI Studio Web)
-3. Free GitHub Models (`github/<model>` via `GITHUB_TOKEN`) or OpenAI (`openai/<model>` via `OPENAI_API_KEY`)
+2. Free GitHub Models (`github/<model>` via `GITHUB_TOKEN`)
+3. OpenAI API (`openai/<model>` via `OPENAI_API_KEY`)
 """
 
 from __future__ import annotations
@@ -18,12 +18,23 @@ from typing import Callable
 import requests
 from google import genai
 
-from clawreel.aistudio_cookie_bridge import extract_json_object, open_aistudio_with_cookies
-
 DEPRECATED_PREFIXES = ("gemini-1.5-", "gemini-2.0-")
 DEPRECATED_EXACT = {"gemini-pro", "lyria-realtime-exp"}
 PER_MODEL_TIMEOUT_SEC = int(os.environ.get("CLAWREEL_MODEL_TIMEOUT_SEC", "45"))
-VALID_AI_MODES = ("cookie-first", "api-first", "api-only")
+
+
+def extract_json_object(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("Empty response text from model.")
+    fenced = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", text)
+    if fenced:
+        return json.loads(fenced.group(1))
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        return json.loads(text[start : end + 1])
+    return json.loads(text)
 
 
 def parse_model_names(raw: str) -> list[str]:
@@ -49,7 +60,6 @@ class ModelRouter:
         self.stats: dict[str, dict] = {
             m: {"ok": 0, "fail": 0, "last_error": ""} for m in self.models
         }
-        self.last_aistudio_screenshot: str = ""
 
     def set_models(self, raw_models: str) -> list[str]:
         parsed = parse_model_names(raw_models)
@@ -95,14 +105,6 @@ class ModelRouter:
         return extract_json_object(content)
 
     def _call_single(self, model_id: str, prompt: str) -> dict:
-        if model_id == "aistudio-cookie":
-            res = open_aistudio_with_cookies(prompt=prompt, cookies_path="cookies.json")
-            if res.get("screenshot"):
-                self.last_aistudio_screenshot = str(res["screenshot"])
-            if not res.get("ok"):
-                raise RuntimeError(res.get("reason", "AI Studio cookie bridge failed."))
-            return res["data"]
-
         if model_id.startswith("github/"):
             gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
             if not gh_token:
@@ -136,27 +138,12 @@ class ModelRouter:
             raise RuntimeError("Empty response from model.")
         return json.loads(text)
 
-    def _effective_queue(self, ai_mode: str | None = None) -> list[str]:
-        mode = (ai_mode or os.environ.get("CLAWREEL_AI_MODE", "")).strip().lower()
-        cookie_flag = os.environ.get("CLAWREEL_AISTUDIO_COOKIE_MODE", "false").lower() == "true"
-        if not mode:
-            mode = "cookie-first" if cookie_flag else "api-first"
-
+    def _effective_queue(self) -> list[str]:
         base = list(self.models)
-        # Rotate from active_index first
         if base:
             start = self.active_index % len(base)
             base = base[start:] + base[:start]
 
-        if mode == "cookie-first":
-            base = ["aistudio-cookie"] + [m for m in base if m != "aistudio-cookie"]
-        elif mode == "api-first":
-            if "aistudio-cookie" not in base and cookie_flag:
-                base.append("aistudio-cookie")
-        elif mode == "api-only":
-            base = [m for m in base if m != "aistudio-cookie"]
-
-        # Optional free GitHub Models fallback when GITHUB_TOKEN is available
         if os.environ.get("GITHUB_TOKEN") and "github/gpt-4o-mini" not in base:
             if os.environ.get("CLAWREEL_GITHUB_MODELS", "true").lower() == "true":
                 base.append("github/gpt-4o-mini")
@@ -168,9 +155,8 @@ class ModelRouter:
         self,
         prompt: str,
         on_fallback: Callable[[str, str, str], None] | None = None,
-        ai_mode: str | None = None,
     ) -> tuple[str, dict]:
-        queue = self._effective_queue(ai_mode)
+        queue = self._effective_queue()
         if not queue:
             raise RuntimeError(
                 "No models configured. Launch GitHub Actions with model_names or send /set_models m1, m2."
@@ -181,11 +167,10 @@ class ModelRouter:
 
         for idx, model_id in enumerate(queue):
             started = time.monotonic()
-            timeout = 85 if model_id == "aistudio-cookie" else PER_MODEL_TIMEOUT_SEC
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             try:
                 future = ex.submit(self._call_single, model_id, prompt)
-                data = future.result(timeout=timeout)
+                data = future.result(timeout=PER_MODEL_TIMEOUT_SEC)
                 ex.shutdown(wait=False)
                 if model_id in self.models:
                     self.active_index = self.models.index(model_id)
@@ -196,7 +181,7 @@ class ModelRouter:
             except concurrent.futures.TimeoutError:
                 ex.shutdown(wait=False, cancel_futures=True)
                 elapsed = int(time.monotonic() - started)
-                err_msg = f"Timed out after {elapsed}s (limit {timeout}s)"
+                err_msg = f"Timed out after {elapsed}s (limit {PER_MODEL_TIMEOUT_SEC}s)"
                 self.stats.setdefault(model_id, {"ok": 0, "fail": 0, "last_error": ""})
                 self.stats[model_id]["fail"] += 1
                 self.stats[model_id]["last_error"] = err_msg
