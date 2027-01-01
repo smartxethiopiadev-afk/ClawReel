@@ -61,6 +61,7 @@ tmp/
 render_output/
 clawreel_state.json
 .clawreel_stop
+.clawreel_reload
 
 # --- Explicitly keep OpenClaw / ClawReel files ---
 !.gitignore
@@ -71,6 +72,9 @@ clawreel_state.json
 !.github/workflows/clawreel.yml
 !clawreel/
 !clawreel/*.py
+!skills/
+!skills/clawreel-video/
+!skills/clawreel-video/SKILL.md
 !colab/
 !colab/clawreel_master_render.ipynb
 !colab/render_engine.py

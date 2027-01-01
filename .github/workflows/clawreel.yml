@@ -1,4 +1,4 @@
-name: ClawReel Bot (Telegram-Controlled)
+name: ClawReel OpenClaw (Telegram-Controlled)
 
 on:
   workflow_dispatch:
@@ -17,8 +17,16 @@ on:
           - hybrid
           - playwright
           - drive-queue
+      agent_runtime:
+        description: "Agent runtime (openclaw runs Telegram + video skill)"
+        required: true
+        type: choice
+        default: "openclaw"
+        options:
+          - openclaw
+          - python-fallback
       auto_restart:
-        description: "Keep bot alive across 6h GitHub limit until Telegram /stop"
+        description: "Keep OpenClaw alive across 6h GitHub limit until Telegram /stop"
         required: false
         type: boolean
         default: true
@@ -51,6 +59,7 @@ jobs:
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       CLAWREEL_MODEL_NAMES: ${{ github.event.inputs.model_names }}
       CLAWREEL_BRIDGE_MODE: ${{ github.event.inputs.bridge_mode }}
+      CLAWREEL_AGENT_RUNTIME: ${{ github.event.inputs.agent_runtime }}
       CLAWREEL_AUTO_RESTART: ${{ github.event.inputs.auto_restart }}
       CLAWREEL_AUTO_UPDATE: ${{ github.event.inputs.auto_update }}
       CLAWREEL_UPDATE_CHECK_SEC: "30"
@@ -69,9 +78,10 @@ jobs:
       CLAWREEL_POLL_INTERVAL_SEC: "15"
       CLAWREEL_MAX_RUNTIME_MIN: "340"
       CLAWREEL_YT_DRAFT: "false"
+      PYTHONUNBUFFERED: "1"
 
     steps:
-      - name: Checkout ClawReel Python repository
+      - name: Checkout ClawReel + OpenClaw repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -88,6 +98,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Setup Node.js 24 LTS for OpenClaw Gateway
+        if: ${{ github.event.inputs.agent_runtime != 'python-fallback' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install OpenClaw CLI
+        if: ${{ github.event.inputs.agent_runtime != 'python-fallback' }}
+        run: |
+          npm install -g openclaw
+          openclaw --version
+
       - name: Install Playwright Chromium for Colab Cookie Bridge
         if: ${{ github.event.inputs.bridge_mode != 'drive-queue' }}
         run: playwright install chromium --with-deps
@@ -98,30 +120,34 @@ jobs:
           echo "$COLAB_COOKIES_B64" | base64 -d > cookies.json
           echo "cookies.json ready (gitignored)."
 
-      - name: Run ClawReel with zero-downtime hot auto-update loop
+      - name: Run OpenClaw + ClawReel with zero-downtime hot auto-update loop
         id: bot
-        env:
-          PYTHONUNBUFFERED: "1"
         run: |
           set +e
           export CLAWREEL_ACTION_START_EPOCH=$(date +%s)
           LAST_CODE=0
           CRASH_COUNT=0
 
+          ENTRY="clawreel.openclaw_boot"
+          if [ "$CLAWREEL_AGENT_RUNTIME" = "python-fallback" ]; then
+            ENTRY="clawreel.bot"
+          fi
+          echo "[Supervisor] Starting runtime=$CLAWREEL_AGENT_RUNTIME entry=$ENTRY"
+
           while true; do
-            python -u -m clawreel.bot
+            python -u -m "$ENTRY"
             CODE=$?
             LAST_CODE=$CODE
-            echo "[Supervisor] clawreel.bot exited with code=$CODE"
+            echo "[Supervisor] $ENTRY exited with code=$CODE"
 
-            # User sent /stop on Telegram
+            # User sent stop command on Telegram
             if [ -f .clawreel_stop ] || [ "$CODE" -eq 0 ]; then
               echo "stopped_by_user=true" >> "$GITHUB_OUTPUT"
               echo "exit_code=0" >> "$GITHUB_OUTPUT"
               break
             fi
 
-            # Fatal config error (e.g. missing/invalid TELEGRAM_BOT_TOKEN) — fail fast with clear log
+            # Fatal config error (missing/invalid TELEGRAM_BOT_TOKEN or OpenClaw CLI missing)
             if [ "$CODE" -eq 78 ]; then
               echo "[Supervisor] Fatal configuration error — check logs above and fix GitHub Secrets."
               echo "stopped_by_user=false" >> "$GITHUB_OUTPUT"
@@ -129,7 +155,7 @@ jobs:
               exit 78
             fi
 
-            # Hot self-update from GitHub — restart instantly in <1s without losing state!
+            # Hot self-update from GitHub — restart instantly in <2s without losing state!
             if [ "$CODE" -eq 75 ]; then
               echo "[Supervisor] New GitHub changes applied — hot reloading immediately..."
               CRASH_COUNT=0
@@ -144,15 +170,15 @@ jobs:
               break
             fi
 
-            # Unexpected error — retry automatically up to 10 consecutive times
+            # Unexpected error — retry automatically up to 5 consecutive times
             CRASH_COUNT=$((CRASH_COUNT + 1))
-            if [ "$CRASH_COUNT" -ge 10 ]; then
+            if [ "$CRASH_COUNT" -ge 5 ]; then
               echo "[Supervisor] Too many consecutive errors ($CRASH_COUNT) — exiting."
               echo "stopped_by_user=false" >> "$GITHUB_OUTPUT"
               echo "exit_code=$LAST_CODE" >> "$GITHUB_OUTPUT"
               exit "$LAST_CODE"
             fi
-            echo "[Supervisor] Retrying in 5s (attempt $CRASH_COUNT/10)..."
+            echo "[Supervisor] Retrying in 5s (attempt $CRASH_COUNT/5)..."
             sleep 5
           done
           exit 0
@@ -166,13 +192,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "6h window reached without /stop — relaunching ClawReel..."
+          echo "6h window reached without stop — relaunching OpenClaw + ClawReel..."
           gh workflow run clawreel.yml \
             -f model_names="$CLAWREEL_MODEL_NAMES" \
             -f bridge_mode="$CLAWREEL_BRIDGE_MODE" \
+            -f agent_runtime="$CLAWREEL_AGENT_RUNTIME" \
             -f auto_restart="true" \
             -f auto_update="$CLAWREEL_AUTO_UPDATE"
 
       - name: Cleanup local secret files
         if: always()
-        run: rm -f cookies.json .clawreel_stop clawreel_state.json
+        run: rm -f cookies.json .clawreel_stop .clawreel_reload clawreel_state.json "$HOME/.openclaw/openclaw.json"

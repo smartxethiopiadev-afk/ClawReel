@@ -1,0 +1,530 @@
+"""OpenClaw + ClawReel Supervisor & Zero-Downtime Launcher.
+
+This script makes OpenClaw the REAL Telegram agent & orchestrator:
+1. Verifies GitHub Secrets (never logs secret values!) & Telegram token via getMe.
+2. Generates ~/.openclaw/openclaw.json with Gemini primary + fallback queue and Telegram channel.
+3. Syncs skills/clawreel-video/SKILL.md + SOUL.md into OpenClaw's workspace so OpenClaw
+   generates videos & triggers Colab/Drive renders via `python -u -m clawreel.cli ...`.
+4. Runs `openclaw gateway run` headless with live log capture & clear error reporting to Telegram.
+5. Watches GitHub every 30s for new pushes (hot-updates without stopping the GitHub Action;
+   validates Python syntax with py_compile & rolls back automatically on typos).
+6. Honors `.clawreel_stop` (clean exit 0, disables auto-restart) and 340m handoff (exit 42).
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import requests
+
+from clawreel.model_router import parse_model_names
+
+STOP_FLAG = Path(".clawreel_stop")
+RELOAD_FLAG = Path(".clawreel_reload")
+STATE_FILE = Path("clawreel_state.json")
+
+OPENCLAW_HOME = Path.home() / ".openclaw"
+OPENCLAW_CONFIG = OPENCLAW_HOME / "openclaw.json"
+OPENCLAW_WORKSPACE = OPENCLAW_HOME / "workspace"
+
+REPO_ROOT = Path.cwd().resolve()
+SKILL_SRC = REPO_ROOT / "skills" / "clawreel-video" / "SKILL.md"
+SKILL_DST = OPENCLAW_WORKSPACE / "skills" / "clawreel-video" / "SKILL.md"
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+BRIDGE_MODE = os.environ.get("CLAWREEL_BRIDGE_MODE", "hybrid")
+MAX_RUNTIME_SEC = int(os.environ.get("CLAWREEL_MAX_RUNTIME_MIN", "340")) * 60
+UPDATE_CHECK_SEC = max(15, int(os.environ.get("CLAWREEL_UPDATE_CHECK_SEC", "30")))
+AUTO_UPDATE_ENABLED = os.environ.get("CLAWREEL_AUTO_UPDATE", "true").lower() == "true"
+GIT_BRANCH = os.environ.get("CLAWREEL_GIT_BRANCH", "").strip()
+
+_env_start = os.environ.get("CLAWREEL_ACTION_START_EPOCH", "").strip()
+ACTION_START_EPOCH = float(_env_start) if _env_start.isdigit() else time.time()
+
+RELOAD_EXIT_CODE = 75
+HANDOFF_EXIT_CODE = 42
+FATAL_CONFIG_EXIT_CODE = 78
+
+last_bad_sha: str | None = None
+bot_username: str = ""
+gateway_token: str = os.environ.get("OPENCLAW_GATEWAY_TOKEN") or secrets.token_hex(24)
+
+
+def log(msg: str) -> None:
+    print(f"[OpenClaw-Boot] {msg}", flush=True)
+
+
+def run_cmd(args: list[str], timeout: int = 60, env: dict | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def current_commit_short() -> str:
+    try:
+        res = run_cmd(["git", "rev-parse", "--short", "HEAD"], timeout=10)
+        return res.stdout.strip() if res.returncode == 0 else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def detect_git_branch() -> str:
+    if GIT_BRANCH:
+        return GIT_BRANCH
+    try:
+        res = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], timeout=10)
+        branch = res.stdout.strip()
+        if branch and branch != "HEAD":
+            return branch
+    except Exception:
+        pass
+    return "main"
+
+
+def uptime_text() -> str:
+    elapsed = max(0, int(time.time() - ACTION_START_EPOCH))
+    mins, secs = divmod(elapsed, 60)
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins}m {secs}s"
+
+
+def active_models() -> list[str]:
+    if STATE_FILE.exists():
+        try:
+            saved = json.loads(STATE_FILE.read_text(encoding="utf-8")).get("models")
+            if isinstance(saved, list) and saved:
+                return [str(m) for m in saved if m]
+        except Exception:
+            pass
+    return parse_model_names(os.environ.get("CLAWREEL_MODEL_NAMES", ""))
+
+
+def telegram_direct_send(text: str) -> tuple[bool, str]:
+    """Direct Telegram Bot API notifier (never swallows errors!)."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False, "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID missing"
+    if not TELEGRAM_CHAT_ID.lstrip("-").isdigit():
+        return False, "TELEGRAM_CHAT_ID must be numeric (not @username)"
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": text[:3900]},
+            timeout=20,
+        )
+        if resp.ok:
+            return True, "ok"
+        return False, f"HTTP {resp.status_code}: {resp.text[:250]}"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def notify_user(text: str, use_openclaw: bool = True) -> None:
+    """Sends a Telegram message via OpenClaw CLI first, then direct Bot API fallback."""
+    if use_openclaw and TELEGRAM_CHAT_ID and TELEGRAM_CHAT_ID.lstrip("-").isdigit():
+        env = os.environ.copy()
+        env["OPENCLAW_GATEWAY_TOKEN"] = gateway_token
+        try:
+            res = run_cmd(
+                [
+                    "openclaw", "message", "send",
+                    "--channel", "telegram",
+                    "--target", TELEGRAM_CHAT_ID,
+                    "--message", text[:3900],
+                ],
+                timeout=30,
+                env=env,
+            )
+            if res.returncode == 0:
+                return
+            log(f"openclaw message send warning (exit {res.returncode}): {(res.stderr or res.stdout).strip()[:220]}")
+        except Exception as exc:
+            log(f"openclaw message send exception: {exc}")
+
+    ok, detail = telegram_direct_send(text)
+    if not ok:
+        log(f"TELEGRAM NOTIFY FAILED: {detail}")
+
+
+def verify_telegram_token() -> bool:
+    global bot_username
+    if not TELEGRAM_BOT_TOKEN:
+        log("FATAL: TELEGRAM_BOT_TOKEN secret is MISSING!")
+        return False
+    try:
+        resp = requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getMe", timeout=20)
+        data = resp.json()
+        if not resp.ok or not data.get("ok"):
+            log(f"FATAL: TELEGRAM_BOT_TOKEN is INVALID! Response: {resp.text[:250]}")
+            return False
+        bot_username = data["result"].get("username", "")
+        log(f"Telegram token VERIFIED! Connected as @{bot_username} (id={data['result'].get('id')})")
+        return True
+    except Exception as exc:
+        log(f"FATAL: Could not verify Telegram token: {type(exc).__name__}: {exc}")
+        return False
+
+
+def log_diagnostics() -> None:
+    def flag(name: str) -> str:
+        return "SET" if os.environ.get(name, "").strip() else "MISSING"
+
+    models = active_models()
+    chat_state = "MISSING"
+    if TELEGRAM_CHAT_ID:
+        chat_state = "SET (numeric)" if TELEGRAM_CHAT_ID.lstrip("-").isdigit() else "INVALID (must be numeric)"
+    log("=== OpenClaw + ClawReel Startup Diagnostics ===")
+    log(f"  Commit: {current_commit_short()} | Branch: {detect_git_branch()} | Auto-Update: {AUTO_UPDATE_ENABLED} ({UPDATE_CHECK_SEC}s)")
+    log(f"  TELEGRAM_BOT_TOKEN: {flag('TELEGRAM_BOT_TOKEN')}")
+    log(f"  TELEGRAM_CHAT_ID: {chat_state}")
+    log(f"  GEMINI_API_KEY: {flag('GEMINI_API_KEY')}")
+    log(f"  COLAB_NOTEBOOK_URL: {flag('COLAB_NOTEBOOK_URL')}")
+    log(f"  COLAB_COOKIES_B64: {flag('COLAB_COOKIES_B64')} (cookies.json: {'EXISTS' if Path('cookies.json').exists() else 'MISSING'})")
+    log(f"  GOOGLE_DRIVE_FOLDER_ID: {flag('GOOGLE_DRIVE_FOLDER_ID')}")
+    log(f"  GOOGLE_SERVICE_ACCOUNT_JSON: {flag('GOOGLE_SERVICE_ACCOUNT_JSON')}")
+    log(f"  Bridge Mode: {BRIDGE_MODE}")
+    log(f"  Models ({len(models)}): {', '.join(models) or 'EMPTY'}")
+    log("===============================================")
+
+
+def write_openclaw_config_and_workspace() -> None:
+    OPENCLAW_HOME.mkdir(parents=True, exist_ok=True)
+    OPENCLAW_WORKSPACE.mkdir(parents=True, exist_ok=True)
+    SKILL_DST.parent.mkdir(parents=True, exist_ok=True)
+
+    models = active_models()
+    if models:
+        primary_model = f"google/{models[0]}"
+        fallback_models = [f"google/{m}" for m in models[1:]]
+    else:
+        primary_model = ""
+        fallback_models = []
+
+    telegram_cfg: dict = {
+        "enabled": True,
+        "botToken": TELEGRAM_BOT_TOKEN,
+        "groups": {"*": {"requireMention": True}},
+    }
+    if TELEGRAM_CHAT_ID and TELEGRAM_CHAT_ID.lstrip("-").isdigit():
+        telegram_cfg["dmPolicy"] = "allowlist"
+        telegram_cfg["allowFrom"] = [TELEGRAM_CHAT_ID]
+    else:
+        # Allow message so user can discover their numeric Chat ID instead of silent failure
+        telegram_cfg["dmPolicy"] = "open"
+        log("WARNING: TELEGRAM_CHAT_ID missing or non-numeric — using dmPolicy=open temporarily.")
+
+    model_cfg: dict = {}
+    if primary_model:
+        model_cfg["primary"] = primary_model
+    if fallback_models:
+        model_cfg["fallbacks"] = fallback_models
+
+    config: dict = {
+        "gateway": {
+            "mode": "local",
+        },
+        "agents": {
+            "defaults": {
+                "workspace": str(OPENCLAW_WORKSPACE),
+                **({"model": model_cfg} if model_cfg else {}),
+            }
+        },
+        "channels": {
+            "telegram": telegram_cfg,
+        },
+    }
+
+    if GEMINI_API_KEY:
+        config["models"] = {
+            "providers": {
+                "google": {
+                    "api": "google-generative-ai",
+                    "apiKey": GEMINI_API_KEY,
+                }
+            }
+        }
+
+    OPENCLAW_CONFIG.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    os.chmod(OPENCLAW_CONFIG, 0o600)
+    log(f"Wrote OpenClaw config to {OPENCLAW_CONFIG} (primary={primary_model or 'none'}, fallbacks={len(fallback_models)})")
+
+    if SKILL_SRC.exists():
+        shutil.copyfile(SKILL_SRC, SKILL_DST)
+        log(f"Synced OpenClaw skill to {SKILL_DST}")
+
+    soul_text = f"""# ClawReel OpenClaw Agent (SOUL)
+
+You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D YouTube videos from Telegram.
+- Always respond in friendly, clear **Amharic** (keep commands/paths/model IDs/errors in English).
+- Whenever an error happens, **never hide it** — show the exact error message and one clear next step.
+- Repo root path is `{REPO_ROOT}`.
+- To generate videos, trigger Google Drive/Colab rendering, capture screenshots, check diagnostics, update from GitHub, or stop the GitHub Action, **always use the `exec` tool** with the `clawreel-video` skill commands:
+  - Generate & Run: `python -u -m clawreel.cli run --topic "<topic>"`
+  - Generate only: `python -u -m clawreel.cli generate --topic "<topic>"`
+  - Run pending: `python -u -m clawreel.cli run`
+  - Screenshot: `python -u -m clawreel.cli shot`
+  - Status: `python -u -m clawreel.cli status`
+  - Diagnostics: `python -u -m clawreel.cli diag`
+  - Models: `python -u -m clawreel.cli models` / `api-models` / `set-models "m1, m2"`
+  - Self-update: `python -u -m clawreel.cli update`
+  - Stop Action: `python -u -m clawreel.cli stop`
+"""
+    (OPENCLAW_WORKSPACE / "SOUL.md").write_text(soul_text, encoding="utf-8")
+    (OPENCLAW_WORKSPACE / "AGENTS.md").write_text(soul_text, encoding="utf-8")
+
+
+def build_greeting_text(reloaded_from: str = "", changed_files: list[str] | None = None) -> str:
+    models = active_models()
+    if reloaded_from:
+        files_str = ", ".join((changed_files or [])[:6]) or "updates"
+        return (
+            f"ሰላም! OpenClaw + ClawReel ሳይቋረጥ በአዲሱ ኮድ ({reloaded_from} → {current_commit_short()}) "
+            f"ተዘምኖ ተመልሷል!\n"
+            f"ፋይሎች: {files_str}\n"
+            f"Active Model: {models[0] if models else 'None'} | Uptime: {uptime_text()}"
+        )
+    return (
+        "ሰላም! እንኳን በደህና መጣህ — OpenClaw + ClawReel ዝግጁ ነው!\n\n"
+        f"Bot: @{bot_username or 'clawreel'}\n"
+        f"Version: {current_commit_short()}\n"
+        f"Primary Model: {models[0] if models else 'None (ሞዴል አስገባ)'}\n"
+        f"Fallbacks: {', '.join(models[1:]) or 'None'}\n"
+        f"Bridge Mode: {BRIDGE_MODE}\n"
+        f"Auto-Update: {'ON' if AUTO_UPDATE_ENABLED else 'OFF'} (every {UPDATE_CHECK_SEC}s)\n"
+        f"Uptime: {uptime_text()}\n\n"
+        "በአማርኛ ወይም በእንግሊዝኛ ቀጥታ ጻፍልኝ — OpenClaw እራሱ video ያዘጋጃል፣ Colab/Drive run ያደርጋል:\n"
+        "• «ስለ ኢትዮጵያ ታሪክ video ፍጠርና run አርግ»\n"
+        "• «status / diag አሳየኝ»\n"
+        "• «Colab screenshot አምጣ»\n"
+        "• «update አርግ»\n"
+        "• «stop / አቁም»"
+    )
+
+
+def check_and_apply_git_update(force: bool = False) -> dict:
+    global last_bad_sha
+    if not Path(".git").exists():
+        return {"updated": False, "reason": "Not a git repository."}
+
+    branch = detect_git_branch()
+    old_sha = current_commit_short()
+    fetch = run_cmd(["git", "fetch", "origin", branch, "--quiet"], timeout=30)
+    if fetch.returncode != 0:
+        return {"updated": False, "reason": f"git fetch failed: {fetch.stderr.strip()[:160]}"}
+
+    remote = run_cmd(["git", "rev-parse", "--short", f"origin/{branch}"], timeout=10)
+    if remote.returncode != 0:
+        return {"updated": False, "reason": "Could not resolve remote HEAD."}
+    new_sha = remote.stdout.strip()
+    if not new_sha or new_sha == old_sha:
+        last_bad_sha = None
+        return {"updated": False, "sha": old_sha, "branch": branch}
+    if not force and last_bad_sha == new_sha:
+        return {"updated": False, "sha": old_sha, "branch": branch}
+
+    diff = run_cmd(["git", "diff", "--name-only", "HEAD", f"origin/{branch}"], timeout=15)
+    changed_files = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+
+    reset = run_cmd(["git", "reset", "--hard", f"origin/{branch}"], timeout=30)
+    if reset.returncode != 0:
+        return {"updated": False, "reason": f"git reset failed: {reset.stderr.strip()[:160]}"}
+
+    py_files = [f for f in changed_files if f.endswith(".py") and Path(f).exists()]
+    if py_files:
+        chk = run_cmd([sys.executable, "-m", "py_compile", *py_files], timeout=20)
+        if chk.returncode != 0:
+            last_bad_sha = new_sha
+            run_cmd(["git", "reset", "--hard", old_sha], timeout=20)
+            return {
+                "updated": False,
+                "error": f"Syntax error in {new_sha} — rolled back to {old_sha}:\n{chk.stderr.strip()[:350]}",
+            }
+
+    last_bad_sha = None
+    if "requirements.txt" in changed_files:
+        run_cmd([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], timeout=180)
+
+    return {
+        "updated": True,
+        "branch": branch,
+        "old_sha": old_sha,
+        "new_sha": new_sha,
+        "changed_files": changed_files,
+    }
+
+
+def stop_process(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=10)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def run_openclaw_gateway_loop() -> int:
+    if not shutil.which("openclaw"):
+        log("FATAL: `openclaw` CLI is not installed in PATH!")
+        notify_user(
+            "❌ OpenClaw Error: `openclaw` CLI አልተጫነም። Workflow-ኡ ላይ Node.js 24 + `npm install -g openclaw` step አረጋግጥ።",
+            use_openclaw=False,
+        )
+        return FATAL_CONFIG_EXIT_CODE
+
+    ver = run_cmd(["openclaw", "--version"], timeout=15)
+    log(f"OpenClaw CLI version: {(ver.stdout or ver.stderr).strip()}")
+
+    if not verify_telegram_token():
+        return FATAL_CONFIG_EXIT_CODE
+
+    if not GEMINI_API_KEY:
+        log("WARNING: GEMINI_API_KEY secret is MISSING — OpenClaw won't be able to answer with Gemini until added.")
+
+    log_diagnostics()
+    write_openclaw_config_and_workspace()
+
+    reloaded_from = ""
+    reloaded_files: list[str] = []
+    if RELOAD_FLAG.exists():
+        try:
+            info = json.loads(RELOAD_FLAG.read_text(encoding="utf-8"))
+            reloaded_from = str(info.get("old_sha", ""))
+            reloaded_files = info.get("changed_files", [])
+        except Exception:
+            pass
+        RELOAD_FLAG.unlink(missing_ok=True)
+
+    env = os.environ.copy()
+    env["OPENCLAW_HEADLESS"] = "true"
+    env["OPENCLAW_GATEWAY_TOKEN"] = gateway_token
+    env["PYTHONUNBUFFERED"] = "1"
+    env["CLAWREEL_ACTION_START_EPOCH"] = str(int(ACTION_START_EPOCH))
+
+    log("Starting OpenClaw Gateway (`openclaw gateway run`)...")
+    proc = subprocess.Popen(
+        ["openclaw", "gateway", "run"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+
+    recent_lines: collections.deque[str] = collections.deque(maxlen=60)
+    greeting_sent = False
+    boot_time = time.time()
+    last_update_check = time.time()
+
+    # Non-blocking line reader via selector thread
+    import threading
+    import queue
+
+    line_q: queue.Queue[str] = queue.Queue()
+
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line_q.put(line)
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+
+    def handle_sigterm(_signum: int, _frame: object) -> None:
+        stop_process(proc)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
+
+    while True:
+        # Drain live OpenClaw logs to GitHub Actions stdout
+        while True:
+            try:
+                line = line_q.get_nowait()
+            except queue.Empty:
+                break
+            recent_lines.append(line.rstrip())
+            print(f"[OpenClaw] {line.rstrip()}", flush=True)
+
+        # Send warm greeting shortly after gateway starts successfully
+        if not greeting_sent and time.time() - boot_time >= 8 and proc.poll() is None:
+            greeting_sent = True
+            notify_user(build_greeting_text(reloaded_from, reloaded_files), use_openclaw=True)
+
+        # Clean stop requested via OpenClaw / Telegram (`clawreel.cli stop`)
+        if STOP_FLAG.exists():
+            log("STOP flag detected — shutting down OpenClaw Gateway cleanly.")
+            stop_process(proc)
+            notify_user(
+                f"ደህና ሁን! OpenClaw + ClawReel GitHub Action በንጽሕና ቆሟል (Uptime: {uptime_text()})። Auto-restart ተዘግቷል።",
+                use_openclaw=False,
+            )
+            return 0
+
+        # Manual update requested via OpenClaw (`clawreel.cli update`)
+        if RELOAD_FLAG.exists():
+            log("Hot reload flag detected from CLI update — refreshing OpenClaw in-place...")
+            stop_process(proc)
+            return RELOAD_EXIT_CODE
+
+        # 340m GitHub Actions limit — hand off smoothly
+        if time.time() - ACTION_START_EPOCH >= MAX_RUNTIME_SEC:
+            log("340m runtime limit reached — handing off to fresh GitHub Action run.")
+            notify_user(
+                "የ 6 ሰዓት GitHub ገደብ ደርሷል — OpenClaw ሳይቋረጥ ወደ አዲስ run እያስተላለፍኩ ነው...",
+                use_openclaw=False,
+            )
+            stop_process(proc)
+            return HANDOFF_EXIT_CODE
+
+        # Automatic GitHub hot-update poll
+        if AUTO_UPDATE_ENABLED and time.time() - last_update_check >= UPDATE_CHECK_SEC:
+            last_update_check = time.time()
+            try:
+                res = check_and_apply_git_update(force=False)
+                if res.get("error"):
+                    log(f"Auto-Update rollback: {res['error']}")
+                    notify_user(f"⚠️ Auto-Update rollback:\n{res['error']}", use_openclaw=False)
+                elif res.get("updated"):
+                    changed = res.get("changed_files", [])
+                    log(f"New GitHub commit applied: {res['old_sha']} -> {res['new_sha']} ({changed})")
+                    write_openclaw_config_and_workspace()
+                    if any(f.endswith("openclaw_boot.py") or f == "requirements.txt" for f in changed):
+                        RELOAD_FLAG.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+                        stop_process(proc)
+                        return RELOAD_EXIT_CODE
+                    notify_user(build_greeting_text(res["old_sha"], changed), use_openclaw=False)
+            except Exception as exc:
+                log(f"Auto-Update check warning: {exc}")
+
+        # Check if OpenClaw Gateway exited unexpectedly
+        rc = proc.poll()
+        if rc is not None:
+            # Drain remaining buffered lines
+            time.sleep(0.3)
+            while not line_q.empty():
+                ln = line_q.get_nowait().rstrip()
+                recent_lines.append(ln)
+                print(f"[OpenClaw] {ln}", flush=True)
+            tail = "\n".join(list(recent_lines)[-18:]) or "(no output)"
+            err_msg = f"❌ OpenClaw Gateway stopped unexpectedly (exit code {rc}):\n{tail[-2500:]}"
+            log(err_msg)
+            notify_user(err_msg, use_openclaw=False)
+            return rc if rc != 0 else 1
+
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    sys.exit(run_openclaw_gateway_loop())

@@ -1,32 +1,32 @@
-# ClawReel
+# ClawReel + OpenClaw
 
-100% Python, Telegram-controlled 3D video automation running on **GitHub Actions** + **Google Colab T4 GPU (Cookie Bridge + Drive Queue Backup)**.
-All local UI/UX web guide files are excluded via `.gitignore` so only pure Python ClawReel files are pushed to GitHub.
+100% **OpenClaw-powered**, Telegram-controlled 3D YouTube video automation running on **GitHub Actions** + **Google Colab T4 GPU (Playwright Cookie Bridge + Google Drive Queue)**.
+
+**OpenClaw Gateway** owns the Telegram channel, speaks friendly Amharic, reports exact errors live, and uses the **`clawreel-video` OpenClaw Skill** (`exec` tool → `python -u -m clawreel.cli ...`) to generate scripts/Blender code and trigger Colab/Drive video rendering.
 
 ## 1. GitHub Actions Secrets
 Add these under **Repo Settings → Secrets and variables → Actions**:
 - `GEMINI_API_KEY` — Official Gemini API key
 - `TELEGRAM_BOT_TOKEN` — From `@BotFather`
-- `TELEGRAM_CHAT_ID` — Your numeric Telegram chat ID (restricts bot access to you only)
+- `TELEGRAM_CHAT_ID` — Your **numeric** Telegram chat ID
 - `COLAB_COOKIES_B64` — Base64 string of your exported Colab `cookies.json` (`base64 -w0 cookies.json`)
 - `COLAB_NOTEBOOK_URL` — URL of `clawreel_master_render.ipynb` on Google Colab
 - `GOOGLE_DRIVE_FOLDER_ID` — Drive folder ID for `clawreel_jobs/`
-- `GOOGLE_SERVICE_ACCOUNT_JSON` — Service Account JSON with Drive folder access
+- `GOOGLE_SERVICE_ACCOUNT_JSON` — Service Account JSON with Editor access to `clawreel_jobs/`
 
 ## 2. Launch on GitHub Actions
-1. Open **Actions → ClawReel Bot (Telegram-Controlled) → Run workflow**.
-2. Enter **multiple comma-separated model names** in `model_names`.
-3. ClawReel rotates automatically to the next model whenever one fails.
-4. Keep `auto_restart: true` to stay alive across GitHub's 6-hour limit.
-5. **The Action stops ONLY when you send `/stop` on Telegram.**
+1. Open **Actions → ClawReel OpenClaw (Telegram-Controlled) → Run workflow**.
+2. Enter comma-separated Gemini model IDs in `model_names`.
+3. Choose `agent_runtime: openclaw` (default) and `bridge_mode: hybrid` (recommended).
+4. Keep `auto_restart: true` and `auto_update: true` so pushes hot-update without stopping.
+5. OpenClaw greets you on Telegram and runs until you tell it to stop.
 
-## 3. Telegram Commands
-- `/start` — Status & command menu
-- `/models` — View active model & fallback queue health
-- `/api_models` — List live Gemini API models
-- `/set_models m1, m2, m3` — Update fallback queue live
-- `<any topic>` — Generate Script + Blender `bpy` + Edit Plan
-- `/run` — Enqueue job + open Colab via Playwright cookie
-- `/shot` — Capture live Google Colab screenshot
-- `/status` — Job state & uptime
-- `/stop` — Stop the GitHub Action immediately & disable auto-restart
+## 3. What You Can Tell OpenClaw on Telegram
+Just talk naturally in Amharic or English:
+- *"ስለ ኢትዮጵያ ታሪክ video ፍጠርና run አርግ"* → runs `clawreel.cli run --topic "..."`
+- *"Colab screenshot አምጣ"* → runs `clawreel.cli shot`
+- *"status / diag አሳየኝ"* → runs `clawreel.cli status` / `diag`
+- *"update አርግ"* → pulls latest GitHub changes safely without stopping
+- *"stop / አቁም"* → stops GitHub Action cleanly (`auto_restart` off)
+
+*(A standalone `python-fallback` option is also included in the workflow dropdown if you ever want to test Telegram directly without OpenClaw.)*
