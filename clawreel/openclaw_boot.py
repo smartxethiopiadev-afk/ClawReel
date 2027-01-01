@@ -28,6 +28,7 @@ from pathlib import Path
 import requests
 
 from clawreel.model_router import get_gemini_api_keys, parse_model_names
+from clawreel.telegram_ui import MAIN_KEYBOARD, register_telegram_menu
 
 STOP_FLAG = Path(".clawreel_stop")
 RELOAD_FLAG = Path(".clawreel_reload")
@@ -136,6 +137,7 @@ def telegram_direct_send(text: str, html_mode: bool = True) -> tuple[bool, str]:
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text[:3900],
         "disable_web_page_preview": True,
+        "reply_markup": MAIN_KEYBOARD,
     }
     if html_mode:
         payload["parse_mode"] = "HTML"
@@ -200,6 +202,8 @@ def verify_telegram_token() -> bool:
             return False
         bot_username = data["result"].get("username", "")
         log(f"Telegram token VERIFIED! Connected as @{bot_username} (id={data['result'].get('id')})")
+        ok_menu, menu_detail = register_telegram_menu(TELEGRAM_BOT_TOKEN)
+        log(f"Telegram Menu commands registered: {ok_menu} ({menu_detail})")
         return True
     except Exception as exc:
         log(f"FATAL: Could not verify Telegram token: {type(exc).__name__}: {exc}")
@@ -222,8 +226,8 @@ def log_diagnostics() -> None:
     log(f"  GROQ_API_KEY: {flag('GROQ_API_KEY')} | OPENROUTER_API_KEY: {flag('OPENROUTER_API_KEY')} | OPENAI_API_KEY: {flag('OPENAI_API_KEY')}")
     log(f"  HF_TOKEN (Thumbnails): {flag('HF_TOKEN')} | THUMBNAIL_API_KEY: {flag('THUMBNAIL_API_KEY')}")
     log(f"  COLAB_NOTEBOOK_URL: {flag('COLAB_NOTEBOOK_URL')}")
-    log(f"  COLAB_COOKIES_B64: {flag('COLAB_COOKIES_B64')} (cookies.json: {'EXISTS' if Path('cookies.json').exists() else 'MISSING'})")
-    log(f"  AISTUDIO_COOKIES_B64: {flag('AISTUDIO_COOKIES_B64')}")
+    log(f"  COLAB_COOKIES_JSON: {flag('COLAB_COOKIES_JSON')} | COLAB_COOKIES_B64: {flag('COLAB_COOKIES_B64')} (cookies.json: {'EXISTS' if Path('cookies.json').exists() else 'MISSING'})")
+    log(f"  AISTUDIO_COOKIES_JSON: {flag('AISTUDIO_COOKIES_JSON')} | AISTUDIO_COOKIES_B64: {flag('AISTUDIO_COOKIES_B64')}")
     log(f"  GOOGLE_DRIVE_FOLDER_ID: {flag('GOOGLE_DRIVE_FOLDER_ID')}")
     log(f"  GOOGLE_SERVICE_ACCOUNT_JSON: {flag('GOOGLE_SERVICE_ACCOUNT_JSON')}")
     log(f"  Bridge Mode: {BRIDGE_MODE}")
@@ -315,9 +319,23 @@ You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D 
 - Whenever ANY error happens (especially Colab / AI Studio / cookies / API quota), **never hide it** — show the exact error message, URL/console error if available, confirm screenshot was sent to Telegram, and give one clear next step.
 - Repo root path is `{REPO_ROOT}`.
 - Active Skills: `{', '.join(synced_skills) or 'clawreel-video'}`.
+- **CRITICAL Telegram Button Mapping** (when the user taps a bottom Reply Keyboard button, act immediately):
+  - `🎬 3D Video` -> ask the user briefly in Amharic what topic they want for the 3D animation (and run `run --topic "<topic>" --via-aistudio` once they reply)
+  - `⚡ Colab Run all` or `/runall` -> run `{py_bin} -u -m clawreel.cli colab-run`
+  - `📊 Status` or `/status` -> run `{py_bin} -u -m clawreel.cli status`
+  - `🆕 AI New Chat` -> run `{py_bin} -u -m clawreel.cli aistudio-new`
+  - `🔄 AI Reload` -> run `{py_bin} -u -m clawreel.cli aistudio-reload`
+  - `📸 Screenshot` or `/shot` -> run `{py_bin} -u -m clawreel.cli shot` (or `aistudio-shot` if they asked for AI Studio)
+  - `🎙 Voice Gen` -> ask the user for the text to turn into speech, then run `aistudio-voice --text "<text>"`
+  - `🖼 Thumbnail` -> ask the user for the thumbnail idea, then run `thumbnail --prompt "<english_prompt>" --aspect 16:9`
+  - `✂️ Podcast Clip` -> ask the user for the YouTube link, then run `clip --url "<url>"` (or `aistudio-video --url "<url>"`)
+  - `🩺 Diag` or `/diag` -> run `{py_bin} -u -m clawreel.cli diag`
+  - `🔄 Update` or `/update` -> run `{py_bin} -u -m clawreel.cli update`
+  - `🛑 Stop` or `/stop` -> run `{py_bin} -u -m clawreel.cli stop`
 - **CRITICAL**: Always run CLI commands using the exact Python 3.11 interpreter `{py_bin}` (NEVER `/usr/bin/python`):
-  - Generate & Run 3D Video: `{py_bin} -u -m clawreel.cli run --topic "<topic>"`
-  - Generate only: `{py_bin} -u -m clawreel.cli generate --topic "<topic>"`
+  - Generate & Run 3D Video (API Brain -> AI Studio Cookies -> Colab): `{py_bin} -u -m clawreel.cli run --topic "<topic>" --via-aistudio`
+  - Generate & Run 3D Video (Fast API direct): `{py_bin} -u -m clawreel.cli run --topic "<topic>"`
+  - Generate only: `{py_bin} -u -m clawreel.cli generate --topic "<topic>" [--via-aistudio]`
   - Run pending: `{py_bin} -u -m clawreel.cli run`
   - Colab Run all: `{py_bin} -u -m clawreel.cli colab-run`
   - Screenshot: `{py_bin} -u -m clawreel.cli shot`

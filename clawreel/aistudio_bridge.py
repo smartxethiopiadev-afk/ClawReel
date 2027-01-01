@@ -35,6 +35,8 @@ from pathlib import Path
 from clawreel.colab_cookie_bridge import (
     CAPTCHA_SIGNALS,
     _launch_chromium,
+    add_cookies_safely,
+    inspect_google_cookies,
     normalize_cookies_for_playwright,
 )
 
@@ -49,7 +51,12 @@ DEFAULT_IMAGE = "/tmp/clawreel_aistudio_image.png"
 
 
 def _load_aistudio_cookies(cookies_path: str = "cookies.json") -> list[dict]:
-    for env_name in ("AISTUDIO_COOKIES_B64", "COLAB_COOKIES_B64"):
+    for env_name in (
+        "AISTUDIO_COOKIES_JSON",
+        "COLAB_COOKIES_JSON",
+        "AISTUDIO_COOKIES_B64",
+        "COLAB_COOKIES_B64",
+    ):
         raw_env = os.environ.get(env_name, "").strip()
         if raw_env:
             if raw_env.startswith("[") or raw_env.startswith("{"):
@@ -66,22 +73,34 @@ def _load_aistudio_cookies(cookies_path: str = "cookies.json") -> list[dict]:
             return normalize_cookies_for_playwright(json.loads(raw_text))
 
     raise FileNotFoundError(
-        "No AI Studio cookies found. Set AISTUDIO_COOKIES_B64 (or COLAB_COOKIES_B64) in GitHub Secrets."
+        "No AI Studio cookies found. Paste raw JSON into AISTUDIO_COOKIES_JSON (or COLAB_COOKIES_JSON) in GitHub Secrets."
     )
 
 
-def _check_auth_or_captcha(page: object, screenshot_path: str, console_errors: list[str]) -> dict | None:
+def _check_auth_or_captcha(
+    page: object,
+    screenshot_path: str,
+    console_errors: list[str],
+    cookie_diag: dict | None = None,
+) -> dict | None:
     current_url = (page.url or "").lower()
     if "accounts.google.com" in current_url:
         page.screenshot(path=screenshot_path, full_page=False)
+        missing = (cookie_diag or {}).get("missingAuthCookies") or []
+        missing_hint = (
+            f" Missing auth cookies: {', '.join(missing[:5])}."
+            if missing
+            else " All core cookies were present — session expired or blocked by datacenter IP."
+        )
         return {
             "ok": False,
             "authState": "signed_out",
             "url": page.url,
+            "cookieDiag": cookie_diag,
             "consoleErrors": console_errors[-5:],
             "reason": (
-                "AI Studio cookies expired or Google redirected to Sign-in (accounts.google.com). "
-                "Export fresh cookies into AISTUDIO_COOKIES_B64."
+                f"AI Studio redirected to Sign-in (accounts.google.com).{missing_hint} "
+                "Paste fresh raw JSON into AISTUDIO_COOKIES_JSON."
             ),
             "screenshot": screenshot_path,
         }
@@ -198,7 +217,10 @@ def _open_context(p: object, cookies: list[dict], accept_downloads: bool = True)
         ),
         locale="en-US",
     )
-    context.add_cookies(cookies)
+    inject_stats = add_cookies_safely(context, cookies)
+    cookie_diag = inspect_google_cookies(cookies)
+    cookie_diag["loaded"] = inject_stats["loaded"]
+    cookie_diag["rejectedCount"] = len(inject_stats["rejected"])
     page = context.new_page()
     page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
     console_errors: list[str] = []
@@ -206,7 +228,7 @@ def _open_context(p: object, cookies: list[dict], accept_downloads: bool = True)
         "console",
         lambda msg: console_errors.append(msg.text[:160]) if msg.type == "error" else None,
     )
-    return browser, context, page, console_errors
+    return browser, context, page, console_errors, cookie_diag
 
 
 def _run_edge_tts_fallback(text: str, out_path: Path, voice: str = "") -> tuple[bool, str]:
@@ -306,7 +328,7 @@ def run_aistudio_action(
 
     with sync_playwright() as p:
         try:
-            browser, _ctx, page, console_errors = _open_context(p, cookies)
+            browser, _ctx, page, console_errors, cookie_diag = _open_context(p, cookies)
         except Exception as exc:
             return {"ok": False, "reason": f"Chromium launch failed: {exc}", "screenshot": ""}
 
@@ -338,7 +360,7 @@ def run_aistudio_action(
                 time.sleep(5)
                 actions.append("Reloaded page")
 
-            blocker = _check_auth_or_captcha(page, screenshot_path, console_errors)
+            blocker = _check_auth_or_captcha(page, screenshot_path, console_errors, cookie_diag)
             if blocker:
                 # For voice mode, give an automatic edge-tts backup so user still gets audio!
                 if act == "voice" and prompt.strip():

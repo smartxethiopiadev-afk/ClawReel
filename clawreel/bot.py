@@ -33,6 +33,7 @@ from clawreel.colab_cookie_bridge import open_colab_with_cookies
 from clawreel.director import QUALITY_PRESETS, generate_package, list_live_api_models
 from clawreel.drive_queue import DriveQueue
 from clawreel.model_router import ModelRouter
+from clawreel.telegram_ui import MAIN_KEYBOARD
 
 logging.basicConfig(
     level=logging.INFO,
@@ -219,6 +220,7 @@ async def send_admin_message(app: Application, text: str, html_mode: bool = True
                 text=chunk,
                 parse_mode=ParseMode.HTML if html_mode else None,
                 disable_web_page_preview=True,
+                reply_markup=MAIN_KEYBOARD,
             )
         except Forbidden as exc:
             ok = False
@@ -634,7 +636,13 @@ async def cmd_run(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     has_colab_creds = bool(
         os.environ.get("COLAB_NOTEBOOK_URL", "").strip()
-        and (Path("cookies.json").exists() or os.environ.get("COLAB_COOKIES_B64", "").strip())
+        and (
+            Path("cookies.json").exists()
+            or os.environ.get("COLAB_COOKIES_JSON", "").strip()
+            or os.environ.get("AISTUDIO_COOKIES_JSON", "").strip()
+            or os.environ.get("COLAB_COOKIES_B64", "").strip()
+            or os.environ.get("AISTUDIO_COOKIES_B64", "").strip()
+        )
     )
     if BRIDGE_MODE in ("hybrid", "playwright") or has_colab_creds:
         await safe_reply(update, "🚀 <i>Google Colab-ን በ Playwright + cookie እየከፈትኩ ነው...</i>")
@@ -684,6 +692,27 @@ async def handle_topic(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     topic = update.effective_message.text.strip()
     if not topic:
+        return
+
+    button_dispatch = {
+        "⚡ Colab Run all": cmd_runall,
+        "📊 Status": cmd_status,
+        "📸 Screenshot": cmd_shot,
+        "🩺 Diag": cmd_diag,
+        "🔄 Update": cmd_update,
+        "🛑 Stop": cmd_stop,
+    }
+    if topic in button_dispatch:
+        await button_dispatch[topic](update, _ctx)
+        return
+    if topic == "🎬 3D Video":
+        await safe_reply(update, "🎬 <b>የ 3D Animation ርዕስህን ጻፍልኝ</b> (ምሳሌ፡ «ስለ አክሱም ሐውልት ታሪክ»)!")
+        return
+    if topic in ("🆕 AI New Chat", "🔄 AI Reload", "🎙 Voice Gen", "🖼 Thumbnail", "✂️ Podcast Clip"):
+        await safe_reply(
+            update,
+            "ℹ️ ይህ button ሙሉ በሙሉ የሚሰራው በ <b>OpenClaw</b> mode ነው (`agent_runtime: openclaw`)።",
+        )
         return
 
     await safe_reply(

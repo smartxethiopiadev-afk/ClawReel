@@ -90,12 +90,10 @@ def list_live_api_models() -> list[str]:
     return sorted(models)
 
 
-def generate_package(
+def build_production_prompt(
     topic: str,
-    router: ModelRouter,
-    on_fallback: Callable[[str, str, str], None] | None = None,
     quality_preset: str | None = None,
-) -> dict:
+) -> tuple[str, dict, str]:
     preset_name, cfg = resolve_quality_settings(quality_preset)
     tts_engine = os.environ.get("CLAWREEL_TTS_ENGINE", "edge-tts")
     whisper_model = os.environ.get("CLAWREEL_WHISPER_MODEL", "base")
@@ -151,9 +149,70 @@ Return JSON with keys:
 - blenderScript (complete self-contained headless Blender 4.2 bpy Python script)
 - editPlan ({{aspectRatio, resolution, fps, transitions, subtitleStyle, musicMood, ffmpegCommandHint, estimatedFileSizeMb, deliveryChannel}})
 """
+    return preset_name, cfg, prompt
 
+
+def generate_package(
+    topic: str,
+    router: ModelRouter,
+    on_fallback: Callable[[str, str, str], None] | None = None,
+    quality_preset: str | None = None,
+) -> dict:
+    preset_name, _cfg, prompt = build_production_prompt(topic, quality_preset)
     model_used, data = router.run_json(prompt, on_fallback=on_fallback)
     data["modelUsed"] = model_used
     data["topic"] = topic
     data["qualityPreset"] = preset_name
     return data
+
+
+def generate_package_via_aistudio(
+    topic: str,
+    router: ModelRouter,
+    quality_preset: str | None = None,
+    on_fallback: Callable[[str, str, str], None] | None = None,
+) -> tuple[dict, dict]:
+    """Two-stage flow: API Brain expands/polishes prompt -> AI Studio Cookies generate the 3D JSON package."""
+    from clawreel.aistudio_bridge import run_aistudio_action
+    from clawreel.model_router import extract_json_object
+
+    preset_name, _cfg, base_prompt = build_production_prompt(topic, quality_preset)
+    crafted_prompt = base_prompt
+
+    # Stage 1: API Brain enhances visual direction & pacing for the topic (best-effort)
+    try:
+        brain_model, brain_out = router.run_json(
+            f"Expand this 3D short video topic into concise, vivid English visual scene beats & camera moves "
+            f"for photorealistic Blender 4.2 animation. Topic: {topic}. "
+            'Return JSON with keys: {"visualBrief": "...", "heroObjects": ["..."], "lightingMood": "..."}',
+            on_fallback=on_fallback,
+        )
+        visual_brief = str(brain_out.get("visualBrief") or "").strip()
+        if visual_brief:
+            crafted_prompt += (
+                f"\nCREATIVE BRIEF (prepared by API brain {brain_model}):\n"
+                f"- Visual direction: {visual_brief}\n"
+                f"- Hero objects: {', '.join(str(x) for x in brain_out.get('heroObjects', []))}\n"
+                f"- Lighting mood: {brain_out.get('lightingMood', 'cinematic')}\n"
+            )
+    except Exception:
+        pass
+
+    # Stage 2: Execute crafted prompt inside Google AI Studio via account cookies
+    ais_res = run_aistudio_action(
+        action="chat",
+        prompt=crafted_prompt,
+        session_url="",
+        wait_sec=50,
+    )
+    if not ais_res.get("ok"):
+        raise RuntimeError(str(ais_res.get("reason") or "AI Studio cookie execution failed"))
+
+    raw_resp = str(ais_res.get("responseText") or "").strip()
+    if not raw_resp:
+        raise RuntimeError("AI Studio returned empty text response.")
+    pkg = extract_json_object(raw_resp)
+    pkg["modelUsed"] = "aistudio-cookie"
+    pkg["topic"] = topic
+    pkg["qualityPreset"] = preset_name
+    return pkg, ais_res

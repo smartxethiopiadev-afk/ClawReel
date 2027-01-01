@@ -19,8 +19,12 @@ Always reply to the user in friendly **Amharic** (keep commands, model IDs, file
 
 ## Commands
 
-### 1. Generate video package AND run Colab/Drive rendering (most common)
-When the user sends a video topic or asks to generate and run a video:
+### 1. Generate 3D video package AND run Colab/Drive rendering (most common)
+When the user asks for a 3D animation using **API Brain -> AI Studio Cookies -> Colab**:
+```bash
+python -u -m clawreel.cli run --topic "<USER_TOPIC>" --via-aistudio
+```
+Or fast direct API generation:
 ```bash
 python -u -m clawreel.cli run --topic "<USER_TOPIC>"
 ```

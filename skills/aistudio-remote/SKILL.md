@@ -1,6 +1,6 @@
 ---
 name: aistudio-remote
-description: Full remote Google AI Studio Account Manager controlled from Telegram via cookies (`AISTUDIO_COOKIES_B64`). Saves mobile internet data by using API as Brain to craft prompts and AI Studio browser cookies as Hands for chat, new chat, YouTube link analysis, voice generation, image generation, reload, health check, and live screenshots with exact error reporting.
+description: Full remote Google AI Studio Account Manager controlled from Telegram via raw JSON cookies (`AISTUDIO_COOKIES_JSON` or `COLAB_COOKIES_JSON`). Saves mobile internet data by using API as Brain to craft prompts and AI Studio browser cookies as Hands for chat, new chat, YouTube link analysis, voice generation, image generation, reload, health check, and live screenshots with exact error reporting.
 version: 1.0.0
 user-invocable: true
 metadata:

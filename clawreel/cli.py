@@ -19,9 +19,15 @@ import requests
 
 from clawreel.aistudio_bridge import run_aistudio_action, run_aistudio_prompt
 from clawreel.colab_cookie_bridge import open_colab_with_cookies
-from clawreel.director import QUALITY_PRESETS, generate_package, list_live_api_models
+from clawreel.director import (
+    QUALITY_PRESETS,
+    generate_package,
+    generate_package_via_aistudio,
+    list_live_api_models,
+)
 from clawreel.drive_queue import DriveQueue
 from clawreel.model_router import ModelRouter, get_gemini_api_keys
+from clawreel.telegram_ui import MAIN_KEYBOARD
 from clawreel.thumbnail_gen import generate_thumbnail
 from clawreel.youtube_clipper import analyze_youtube_podcast
 
@@ -82,6 +88,7 @@ def send_telegram_text(text: str) -> bool:
                 "text": text[:3900],
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
+                "reply_markup": MAIN_KEYBOARD,
             },
             timeout=15,
         )
@@ -153,8 +160,8 @@ def env_checklist() -> list[str]:
         f"HF_TOKEN (Hugging Face Thumbnails): {flag('HF_TOKEN')}",
         f"THUMBNAIL_API_KEY: {flag('THUMBNAIL_API_KEY')}",
         f"COLAB_NOTEBOOK_URL: {flag('COLAB_NOTEBOOK_URL')}",
-        f"COLAB_COOKIES_B64: {flag('COLAB_COOKIES_B64')} (cookies.json: {'EXISTS' if Path('cookies.json').exists() else 'MISSING'})",
-        f"AISTUDIO_COOKIES_B64: {flag('AISTUDIO_COOKIES_B64')}",
+        f"COLAB_COOKIES_JSON: {flag('COLAB_COOKIES_JSON')} | COLAB_COOKIES_B64: {flag('COLAB_COOKIES_B64')} (cookies.json: {'EXISTS' if Path('cookies.json').exists() else 'MISSING'})",
+        f"AISTUDIO_COOKIES_JSON: {flag('AISTUDIO_COOKIES_JSON')} | AISTUDIO_COOKIES_B64: {flag('AISTUDIO_COOKIES_B64')}",
         f"GOOGLE_DRIVE_FOLDER_ID: {flag('GOOGLE_DRIVE_FOLDER_ID')}",
         f"GOOGLE_SERVICE_ACCOUNT_JSON: {flag('GOOGLE_SERVICE_ACCOUNT_JSON')}",
         f"Bridge Mode: {BRIDGE_MODE}",
@@ -237,12 +244,41 @@ def cmd_generate(args: argparse.Namespace) -> int:
         notes.append(f"Rotated: {failed} failed ({err[:90]}) -> trying {nxt}")
 
     try:
-        pkg = generate_package(
-            topic,
-            router,
-            on_fallback=on_fallback,
-            quality_preset=preset or None,
-        )
+        via_aistudio = bool(getattr(args, "via_aistudio", False))
+        aistudio_fallback_note = ""
+        if via_aistudio:
+            try:
+                pkg, ais_res = generate_package_via_aistudio(
+                    topic,
+                    router,
+                    quality_preset=preset or None,
+                    on_fallback=on_fallback,
+                )
+                send_telegram_photo(
+                    ais_res.get("screenshot", ""),
+                    "🧠→🍪 API Brain prompt executed in AI Studio!",
+                )
+            except Exception as ais_exc:
+                aistudio_fallback_note = f"AI Studio cookie skipped ({str(ais_exc)[:120]}) -> used API directly"
+                notes.append(aistudio_fallback_note)
+                send_telegram_text(
+                    "⚠️ <b>AI Studio Cookie Fallback</b>\n"
+                    f"<pre>{str(ais_exc)[:600]}</pre>\n"
+                    "<i>በቀጥታ ወደ API Fallback ቀይሬ 3D package እያዘጋጀሁ ነው...</i>"
+                )
+                pkg = generate_package(
+                    topic,
+                    router,
+                    on_fallback=on_fallback,
+                    quality_preset=preset or None,
+                )
+        else:
+            pkg = generate_package(
+                topic,
+                router,
+                on_fallback=on_fallback,
+                quality_preset=preset or None,
+            )
         st["pending_package"] = pkg
         st["models"] = router.models
         st["active_index"] = router.active_index
@@ -269,6 +305,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
             "resolution": ep.get("resolution"),
             "fps": ep.get("fps"),
             "aspectRatio": ep.get("aspectRatio"),
+            "aistudioFallback": aistudio_fallback_note or None,
             "nextStep": "Run `python -u -m clawreel.cli run` to enqueue and launch Colab rendering.",
         }, ensure_ascii=False, indent=2))
         return 0
@@ -318,7 +355,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     has_colab_creds = bool(
         os.environ.get("COLAB_NOTEBOOK_URL", "").strip()
-        and (Path("cookies.json").exists() or os.environ.get("COLAB_COOKIES_B64", "").strip())
+        and (
+            Path("cookies.json").exists()
+            or os.environ.get("COLAB_COOKIES_JSON", "").strip()
+            or os.environ.get("AISTUDIO_COOKIES_JSON", "").strip()
+            or os.environ.get("COLAB_COOKIES_B64", "").strip()
+            or os.environ.get("AISTUDIO_COOKIES_B64", "").strip()
+        )
     )
     if BRIDGE_MODE in ("hybrid", "playwright") or has_colab_creds:
         try:
@@ -333,7 +376,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             result["ok"] = bool(result.get("driveQueued"))
     else:
         result["ok"] = bool(result.get("driveQueued"))
-        result["note"] = "Fast drive-queue active: set COLAB_NOTEBOOK_URL & COLAB_COOKIES_B64 for automatic Run all."
+        result["note"] = "Fast drive-queue active: paste raw JSON into COLAB_COOKIES_JSON & set COLAB_NOTEBOOK_URL for automatic Run all."
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["ok"] else 1
@@ -342,6 +385,15 @@ def cmd_run(args: argparse.Namespace) -> int:
 def _format_browser_error_html(title: str, res: dict) -> str:
     lines = [f"⚠️ <b>{title}</b>", "━━━━━━━━━━━━━━━━━━━━"]
     lines.append(f"<pre>{str(res.get('reason', 'Unknown error'))[:1000]}</pre>")
+    cd = res.get("cookieDiag")
+    if isinstance(cd, dict):
+        lines.append(
+            f"🍪 Cookies: <code>{cd.get('loaded', 0)}/{cd.get('total', 0)}</code> loaded"
+            + (f" | rejected: <code>{cd.get('rejectedCount', 0)}</code>" if cd.get("rejectedCount") else "")
+        )
+        missing = cd.get("missingAuthCookies") or []
+        if missing:
+            lines.append(f"❗ Missing: <code>{', '.join(missing[:6])}</code>")
     if res.get("url"):
         lines.append(f"🔗 <code>{str(res['url'])[:200]}</code>")
     c_errs = res.get("consoleErrors") or []
@@ -648,11 +700,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen = sub.add_parser("generate", help="Generate Script + Blender bpy + Edit Plan")
     p_gen.add_argument("--topic", required=True, help="Video topic")
     p_gen.add_argument("--quality", default="", help="Optional preset: turbo, fast-real, ultra-real")
+    p_gen.add_argument("--via-aistudio", action="store_true", help="API Brain crafts prompt -> AI Studio Cookies build package")
     p_gen.set_defaults(func=cmd_generate)
 
     p_run = sub.add_parser("run", help="Enqueue job to Drive and trigger Colab via Playwright cookie bridge")
     p_run.add_argument("--topic", default="", help="Optional topic to generate before running")
     p_run.add_argument("--quality", default="", help="Optional preset: turbo, fast-real, ultra-real")
+    p_run.add_argument("--via-aistudio", action="store_true", help="API Brain crafts prompt -> AI Studio Cookies build package")
     p_run.set_defaults(func=cmd_run)
 
     sub.add_parser("colab-run", help="Open Colab via cookie and trigger Runtime -> Run all automatically").set_defaults(func=cmd_colab_run)

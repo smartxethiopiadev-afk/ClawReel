@@ -64,6 +64,8 @@ jobs:
       GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      COLAB_COOKIES_JSON: ${{ secrets.COLAB_COOKIES_JSON }}
+      AISTUDIO_COOKIES_JSON: ${{ secrets.AISTUDIO_COOKIES_JSON }}
       COLAB_COOKIES_B64: ${{ secrets.COLAB_COOKIES_B64 }}
       AISTUDIO_COOKIES_B64: ${{ secrets.AISTUDIO_COOKIES_B64 }}
       COLAB_NOTEBOOK_URL: ${{ secrets.COLAB_NOTEBOOK_URL }}
@@ -138,11 +140,10 @@ jobs:
         if: ${{ github.event.inputs.bridge_mode != 'drive-queue' }}
         run: playwright install chromium --with-deps
 
-      - name: Decode Colab cookies.json from GitHub Secret
-        if: ${{ env.COLAB_COOKIES_B64 != '' }}
+      - name: Prepare cookies.json from raw JSON or Base64 GitHub Secret
+        if: ${{ env.COLAB_COOKIES_JSON != '' || env.AISTUDIO_COOKIES_JSON != '' || env.COLAB_COOKIES_B64 != '' || env.AISTUDIO_COOKIES_B64 != '' }}
         run: |
-          python -c "import base64, json, os; raw = os.environ['COLAB_COOKIES_B64'].strip(); data = json.loads(raw) if raw.startswith(('[', '{')) else json.loads(base64.b64decode(''.join(raw.split()) + '=' * ((-len(''.join(raw.split()))) % 4)).decode('utf-8')); open('cookies.json', 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False))"
-          echo "cookies.json ready (gitignored)."
+          python -c "import base64, json, os; raw = next((os.environ.get(k, '').strip() for k in ('COLAB_COOKIES_JSON', 'AISTUDIO_COOKIES_JSON', 'COLAB_COOKIES_B64', 'AISTUDIO_COOKIES_B64') if os.environ.get(k, '').strip()), ''); data = json.loads(raw) if raw.startswith(('[', '{')) else json.loads(base64.b64decode(''.join(raw.split()) + '=' * ((-len(''.join(raw.split()))) % 4)).decode('utf-8')); open('cookies.json', 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False)); print(f'cookies.json ready ({len(data) if isinstance(data, list) else \"obj\"} entries, gitignored).')"
 
       - name: Run OpenClaw + ClawReel with zero-downtime hot auto-update loop
         id: bot
