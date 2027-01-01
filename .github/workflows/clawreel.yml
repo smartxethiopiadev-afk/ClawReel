@@ -9,14 +9,23 @@ on:
         type: string
         default: ""
       bridge_mode:
-        description: "Colab bridge mode"
+        description: "Colab bridge mode (drive-queue is fastest 35s boot, zero CAPTCHA)"
         required: true
         type: choice
-        default: "hybrid"
+        default: "drive-queue"
         options:
+          - drive-queue
           - hybrid
           - playwright
-          - drive-queue
+      quality_preset:
+        description: "Speed vs Photorealism preset"
+        required: true
+        type: choice
+        default: "fast-real"
+        options:
+          - fast-real
+          - ultra-real
+          - turbo
       agent_runtime:
         description: "Agent runtime (openclaw runs Telegram + video skill)"
         required: true
@@ -61,17 +70,18 @@ jobs:
       GOOGLE_DRIVE_OAUTH_JSON: ${{ secrets.GOOGLE_DRIVE_OAUTH_JSON }}
       CLAWREEL_MODEL_NAMES: ${{ github.event.inputs.model_names }}
       CLAWREEL_BRIDGE_MODE: ${{ github.event.inputs.bridge_mode }}
+      CLAWREEL_QUALITY_PRESET: ${{ github.event.inputs.quality_preset }}
       CLAWREEL_AGENT_RUNTIME: ${{ github.event.inputs.agent_runtime }}
       CLAWREEL_AUTO_RESTART: ${{ github.event.inputs.auto_restart }}
       CLAWREEL_AUTO_UPDATE: ${{ github.event.inputs.auto_update }}
-      CLAWREEL_UPDATE_CHECK_SEC: "30"
+      CLAWREEL_UPDATE_CHECK_SEC: "20"
       CLAWREEL_GIT_BRANCH: ${{ github.ref_name }}
       CLAWREEL_RENDER_ENGINE: "EEVEE"
       CLAWREEL_ASPECT_RATIO: "9:16"
-      CLAWREEL_FPS: "30"
-      CLAWREEL_DURATION_SEC: "45"
+      CLAWREEL_FPS: "24"
+      CLAWREEL_DURATION_SEC: "35"
       CLAWREEL_TTS_ENGINE: "edge-tts"
-      CLAWREEL_WHISPER_MODEL: "small"
+      CLAWREEL_WHISPER_MODEL: "base"
       CLAWREEL_NARRATION_LANG: "Amharic"
       CLAWREEL_MAX_RETRIES: "3"
       CLAWREEL_TELEGRAM_LIMIT_MB: "50"
@@ -198,6 +208,7 @@ jobs:
           gh workflow run clawreel.yml \
             -f model_names="$CLAWREEL_MODEL_NAMES" \
             -f bridge_mode="$CLAWREEL_BRIDGE_MODE" \
+            -f quality_preset="$CLAWREEL_QUALITY_PRESET" \
             -f agent_runtime="$CLAWREEL_AGENT_RUNTIME" \
             -f auto_restart="true" \
             -f auto_update="$CLAWREEL_AUTO_UPDATE"

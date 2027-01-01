@@ -1,4 +1,4 @@
-"""ClawReel Director — Generates Cinematic YouTube Script, Blender 4.2 bpy code, and Edit Plan."""
+"""ClawReel Director — Generates Photorealistic, Fast Blender 4.2 bpy + Script + Edit Plan."""
 
 from __future__ import annotations
 
@@ -8,6 +8,60 @@ from typing import Callable
 import requests
 
 from clawreel.model_router import DEPRECATED_EXACT, DEPRECATED_PREFIXES, ModelRouter
+
+QUALITY_PRESETS = {
+    "turbo": {
+        "engine_pref": "BLENDER_EEVEE_NEXT",
+        "width": 720,
+        "height": 1280,
+        "fps": 24,
+        "duration_sec": 30,
+        "samples": 12,
+        "raytracing": False,
+        "desc": "Turbo (~45s render, 720p→1080p NVENC upscale, EEVEE Next)",
+    },
+    "fast-real": {
+        "engine_pref": "BLENDER_EEVEE_NEXT",
+        "width": 1080,
+        "height": 1920,
+        "fps": 24,
+        "duration_sec": 35,
+        "samples": 24,
+        "raytracing": True,
+        "desc": "Fast-Real (~1.5–2.5m, 1080p AgX + EEVEE Next Raytracing)",
+    },
+    "ultra-real": {
+        "engine_pref": "CYCLES",
+        "width": 1080,
+        "height": 1920,
+        "fps": 24,
+        "duration_sec": 30,
+        "samples": 32,
+        "raytracing": True,
+        "desc": "Ultra-Real (~3–6m, 1080p Cycles T4 OptiX/CUDA + AgX + Nishita Sky)",
+    },
+}
+
+
+def resolve_quality_settings(preset_override: str | None = None) -> tuple[str, dict]:
+    preset_name = (
+        preset_override or os.environ.get("CLAWREEL_QUALITY_PRESET", "fast-real")
+    ).strip().lower()
+    if preset_name not in QUALITY_PRESETS:
+        preset_name = "fast-real"
+    cfg = dict(QUALITY_PRESETS[preset_name])
+
+    aspect_ratio = os.environ.get("CLAWREEL_ASPECT_RATIO", "9:16")
+    if aspect_ratio != "9:16":
+        cfg["width"], cfg["height"] = cfg["height"], cfg["width"]
+    cfg["aspect_ratio"] = aspect_ratio
+
+    # Respect explicit env overrides when customized
+    if os.environ.get("CLAWREEL_FPS"):
+        cfg["fps"] = int(os.environ["CLAWREEL_FPS"])
+    if os.environ.get("CLAWREEL_DURATION_SEC"):
+        cfg["duration_sec"] = int(os.environ["CLAWREEL_DURATION_SEC"])
+    return preset_name, cfg
 
 
 def list_live_api_models() -> list[str]:
@@ -34,44 +88,54 @@ def generate_package(
     topic: str,
     router: ModelRouter,
     on_fallback: Callable[[str, str, str], None] | None = None,
+    quality_preset: str | None = None,
 ) -> dict:
-    duration_sec = int(os.environ.get("CLAWREEL_DURATION_SEC", "45"))
-    aspect_ratio = os.environ.get("CLAWREEL_ASPECT_RATIO", "9:16")
-    render_engine = os.environ.get("CLAWREEL_RENDER_ENGINE", "EEVEE")
-    fps = int(os.environ.get("CLAWREEL_FPS", "30"))
+    preset_name, cfg = resolve_quality_settings(quality_preset)
     tts_engine = os.environ.get("CLAWREEL_TTS_ENGINE", "edge-tts")
-    whisper_model = os.environ.get("CLAWREEL_WHISPER_MODEL", "small")
+    whisper_model = os.environ.get("CLAWREEL_WHISPER_MODEL", "base")
     narration_lang = os.environ.get("CLAWREEL_NARRATION_LANG", "Amharic")
 
-    width, height = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
+    width = cfg["width"]
+    height = cfg["height"]
+    fps = cfg["fps"]
+    duration_sec = cfg["duration_sec"]
+    aspect_ratio = cfg["aspect_ratio"]
+    engine_pref = cfg["engine_pref"]
+    samples = cfg["samples"]
     total_frames = max(60, duration_sec * fps)
 
     prompt = f"""
-You are ClawReel Director for a headless Blender 4.2 + edge-tts + faster-whisper + FFmpeg NVENC YouTube 3D pipeline on Google Colab T4 GPU.
+You are ClawReel Director for a high-speed, photorealistic headless Blender 4.2 + edge-tts + faster-whisper + FFmpeg NVENC pipeline on Google Colab T4 GPU.
 Create a complete JSON production package for:
 
 Topic: {topic}
-Narration Language: {narration_lang} (write engaging, natural, viral storytelling narration in {narration_lang})
+Quality Preset: {preset_name} ({cfg['desc']})
+Narration Language: {narration_lang} (engaging, natural, punchy storytelling in {narration_lang})
 Duration: {duration_sec}s ({total_frames} frames @ {fps}fps)
 Resolution: {width}x{height} ({aspect_ratio})
-Preferred Engine: {render_engine}
+Target Engine: {engine_pref}
 TTS Engine: {tts_engine}
 Whisper Model: {whisper_model}
 
-STRICT BLENDER 4.2 SCRIPT REQUIREMENTS (CRITICAL — DO NOT BREAK):
-1. Clear default objects at start (`bpy.ops.wm.read_factory_settings(use_empty=True)`).
-2. Set `scene.render.resolution_x = {width}`, `resolution_y = {height}`, `fps = {fps}`, `frame_start = 1`, `frame_end = {total_frames}`.
-3. Engine selection MUST be Blender 4.2 safe:
-   - Use `'BLENDER_EEVEE_NEXT'` if `'BLENDER_EEVEE_NEXT'` is valid, otherwise `'CYCLES'` (never `'BLENDER_EEVEE'` or `'use_bloom'` which changed in 4.2!).
-   - If using `CYCLES`, set `scene.cycles.samples = 24`, `scene.cycles.use_denoising = True`.
-4. Output directly to `/content/render_output/scene.mp4`:
-   `scene.render.image_settings.file_format = 'FFMPEG'`, `scene.render.ffmpeg.format = 'MPEG4'`, `scene.render.ffmpeg.codec = 'H264'`, `scene.render.ffmpeg.constant_rate_factor = 'MEDIUM'`, `scene.render.filepath = '/content/render_output/scene.mp4'`.
-5. CINEMATIC VISUAL QUALITY (NO BORING DEFAULT CUBES):
-   - Build rich multi-part procedural 3D models matching the topic (e.g. articulated cyclist, spinning spoked wheels, buildings, streetlights, trees, road markings, mountains/sky) using smooth modifiers, bevels, and distinct PBR materials.
-   - Use Blender 4.2 Principled BSDF socket names ONLY (`'Base Color'`, `'Metallic'`, `'Roughness'`, `'Emission Color'`, `'Emission Strength'` — NEVER old 3.x `'Subsurface'` or `'Specular'` or `'Transmission'`).
-   - Add procedural World sky/sunset gradient (`ShaderNodeTexSky` or `ColorRamp` on World background) + 3-point lighting (warm Key Sun, cool Rim Area light, soft Fill) + Depth of Field on Camera (`camera.data.dof.use_dof = True`) tracking the main subject via `TRACK_TO` constraint!
-   - Animate smooth camera tracking/orbiting + continuous hero motion (e.g. spinning wheels, moving character, passing scenery) across all `{total_frames}` frames with smooth Bezier interpolation.
-   - End the script by calling `os.makedirs('/content/render_output', exist_ok=True)` and `bpy.ops.render.render(animation=True)`.
+STRICT BLENDER 4.2 REALISM + SPEED RULES (CRITICAL):
+1. Reset scene cleanly: `bpy.ops.wm.read_factory_settings(use_empty=True)`.
+2. Render dimensions & FPS: `resolution_x = {width}`, `resolution_y = {height}`, `fps = {fps}`, `frame_start = 1`, `frame_end = {total_frames}`.
+3. FAST + REAL ENGINE SETUP:
+   - If target is `'BLENDER_EEVEE_NEXT'`: set `scene.render.engine = 'BLENDER_EEVEE_NEXT'`, `scene.eevee.taa_render_samples = {samples}`, enable raytracing if attribute exists (`if hasattr(scene.eevee, 'use_raytracing'): scene.eevee.use_raytracing = {cfg['raytracing']}`), and NEVER use removed 3.x `scene.eevee.use_bloom`.
+   - If target is `'CYCLES'` (or fallback): set `scene.render.engine = 'CYCLES'`, `scene.cycles.device = 'GPU'`, `scene.cycles.samples = {samples}`, `scene.cycles.use_adaptive_sampling = True`, `scene.cycles.adaptive_threshold = 0.04`, `scene.cycles.use_denoising = True`, `scene.cycles.max_bounces = 4`.
+4. AGX CINEMA COLOR GRADING (HUGE REALISM BOOST):
+   - Set `scene.view_settings.view_transform = 'AgX'` (wrapped in try/except fallback `'Filmic'`), `scene.view_settings.look = 'AgX - Medium High Contrast'` (if supported), `scene.view_settings.exposure = 0.1`.
+   - Add Compositor node tree (`scene.use_nodes = True`) with subtle `CompositorNodeGlare` (`glare_type = 'FOG_GLOW'`, `threshold = 1.2`, `mix = -0.6`) between `Render Layers` and `Composite`.
+5. PHOTOREALISTIC PROCEDURAL PBR & PHYSICAL SKY (NO FLAT PLASTIC):
+   - Build a **Nishita Physical Sky** in the World shader (`ShaderNodeTexSky` with `sky_type = 'NISHITA'`, realistic `sun_elevation`, `air_density`, `dust_density` — or atmospheric night/neon gradient if the topic is at night).
+   - Every material MUST wire procedural surface detail using `ShaderNodeTexNoise` -> `ShaderNodeBump` (to `Normal`) + `ShaderNodeValToRGB` (to `Roughness` & `Base Color`) so asphalt, skin, metal, bark, concrete, or grass look tactile and realistic!
+   - Use ONLY Blender 4.2 Principled BSDF socket names (`'Base Color'`, `'Metallic'`, `'Roughness'`, `'Emission Color'`, `'Emission Strength'`, `'Coat Weight'`, `'Specular IOR Level'`).
+   - Build multi-part detailed geometry (beveled edges, subdivision, spoked wheels/joints, streetlights, trees, terrain/cityscape, vehicles/props) with smooth shading (`shade_smooth()`).
+   - 3-point + rim lighting, shallow Depth of Field (`camera.data.dof.use_dof = True`, `aperture_fstop = 2.8`), `TRACK_TO` constraint on the main hero object, and continuous smooth Bezier animation across `{total_frames}` frames.
+6. OUTPUT SETTINGS:
+   - `os.makedirs('/content/render_output', exist_ok=True)`
+   - `scene.render.image_settings.file_format = 'FFMPEG'`, `scene.render.ffmpeg.format = 'MPEG4'`, `scene.render.ffmpeg.codec = 'H264'`, `scene.render.ffmpeg.constant_rate_factor = 'HIGH'`, `scene.render.filepath = '/content/render_output/scene.mp4'`
+   - Call `bpy.ops.render.render(animation=True)` at the end.
 
 Return JSON with keys:
 - title (string)
@@ -85,4 +149,5 @@ Return JSON with keys:
     model_used, data = router.run_json(prompt, on_fallback=on_fallback)
     data["modelUsed"] = model_used
     data["topic"] = topic
+    data["qualityPreset"] = preset_name
     return data

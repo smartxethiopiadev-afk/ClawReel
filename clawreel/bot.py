@@ -30,7 +30,7 @@ from telegram.error import BadRequest, Conflict, Forbidden, InvalidToken, Telegr
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from clawreel.colab_cookie_bridge import open_colab_with_cookies
-from clawreel.director import generate_package, list_live_api_models
+from clawreel.director import QUALITY_PRESETS, generate_package, list_live_api_models
 from clawreel.drive_queue import DriveQueue
 from clawreel.model_router import ModelRouter
 
@@ -70,6 +70,9 @@ reloaded_info: dict | None = None
 last_bad_sha: str | None = None
 last_error: str = ""
 bot_username: str = ""
+quality_preset: str = os.environ.get("CLAWREEL_QUALITY_PRESET", "fast-real").strip().lower()
+if quality_preset not in QUALITY_PRESETS:
+    quality_preset = "fast-real"
 stop_event = asyncio.Event()
 exit_code = 0
 
@@ -280,6 +283,7 @@ def save_state(reloaded_from: str = "", changed_files: list[str] | None = None) 
         "active_index": router.active_index,
         "last_job_id": last_job_id,
         "pending_package": pending_package,
+        "quality_preset": quality_preset,
     }
     if reloaded_from:
         payload["reloaded_from"] = reloaded_from
@@ -291,7 +295,7 @@ def save_state(reloaded_from: str = "", changed_files: list[str] | None = None) 
 
 
 def restore_state() -> None:
-    global last_job_id, pending_package, reloaded_info
+    global last_job_id, pending_package, reloaded_info, quality_preset
     if not STATE_FILE.exists():
         return
     try:
@@ -306,6 +310,9 @@ def restore_state() -> None:
             }
         last_job_id = data.get("last_job_id")
         pending_package = data.get("pending_package")
+        saved_q = str(data.get("quality_preset", "")).strip().lower()
+        if saved_q in QUALITY_PRESETS:
+            quality_preset = saved_q
         if data.get("reloaded_from"):
             reloaded_info = {
                 "from": data["reloaded_from"],
@@ -399,6 +406,7 @@ def build_greeting_text(compact: bool = False) -> str:
         f"🏷 <b>Version</b> · <code>{esc(sha)}</code>\n"
         f"🧠 <b>Model</b> · <code>{esc(router.current_model or 'None')}</code>\n"
         f"🔀 <b>Queue</b> · <code>{esc(models_text)}</code>\n"
+        f"🎞 <b>Quality</b> · <code>{esc(quality_preset)}</code>\n"
         f"🌉 <b>Bridge</b> · <code>{esc(BRIDGE_MODE)}</code>\n"
         f"🔄 <b>Auto-Update</b> · <code>{esc(auto_badge)}</code>\n"
         f"⏱ <b>Uptime</b> · <code>{esc(uptime_text())}</code>"
@@ -409,6 +417,7 @@ def build_greeting_text(compact: bool = False) -> str:
         header
         + "\n\n📋 <b>ትእዛዞች</b>\n"
         "  ├ /start — ሰላምታና መመሪያ\n"
+        "  ├ /quality — ፍጥነት እና ጥራት ቀይር\n"
         "  ├ /diag — Secrets & ስህተት ፍተሻ\n"
         "  ├ /models — የ fallback ሞዴሎች\n"
         "  ├ /api_models — ቀጥታ API ሞዴሎች\n"
@@ -426,6 +435,36 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not await check_auth(update):
         return
     await safe_reply(update, build_greeting_text(compact=False))
+
+
+async def cmd_quality(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    global quality_preset
+    if not await check_auth(update):
+        return
+    arg = " ".join(ctx.args).strip().lower()
+    if arg in QUALITY_PRESETS:
+        quality_preset = arg
+        save_state()
+        await safe_reply(
+            update,
+            f"✅ <b>Quality Preset ተቀይሯል</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🎞 <b>Selected</b> · <code>{esc(quality_preset)}</code>\n"
+            f"ℹ️ <code>{esc(QUALITY_PRESETS[quality_preset]['desc'])}</code>",
+        )
+        return
+
+    lines = "\n".join(
+        f"  • <code>{esc(k)}</code>{' ✅' if k == quality_preset else ''} — {esc(v['desc'])}"
+        for k, v in QUALITY_PRESETS.items()
+    )
+    await safe_reply(
+        update,
+        "🎞 <b>Render Quality & Speed</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"{lines}\n\n"
+        "💡 ለመቀየር:\n<code>/quality fast-real</code> ወይም <code>/quality ultra-real</code> ወይም <code>/quality turbo</code>",
+    )
 
 
 async def cmd_diag(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -652,7 +691,9 @@ async def handle_topic(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         fallback_notes.append(f"Rotated: {failed} → {nxt} ({err[:80]})")
 
     try:
-        pkg = await asyncio.to_thread(generate_package, topic, router, on_fallback)
+        pkg = await asyncio.to_thread(
+            generate_package, topic, router, on_fallback, quality_preset
+        )
         pending_package = pkg
         save_state()
         note_block = (
@@ -767,6 +808,7 @@ async def main() -> None:
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("quality", cmd_quality))
     app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(CommandHandler("api_models", cmd_api_models))
@@ -798,6 +840,7 @@ async def main() -> None:
         await app.bot.set_my_commands(
             [
                 BotCommand("start", "ሰላምታና መመሪያ"),
+                BotCommand("quality", "ፍጥነት እና ጥራት (turbo/fast-real/ultra-real)"),
                 BotCommand("diag", "Secrets & ስህተት ፍተሻ"),
                 BotCommand("models", "የ fallback ሞዴሎች"),
                 BotCommand("api_models", "ቀጥታ API ሞዴሎች"),

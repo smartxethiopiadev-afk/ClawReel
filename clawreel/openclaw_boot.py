@@ -288,9 +288,14 @@ def write_openclaw_config_and_workspace() -> None:
     os.chmod(OPENCLAW_CONFIG, 0o600)
     log(f"Wrote OpenClaw config to {OPENCLAW_CONFIG} (primary={primary_model or 'none'}, fallbacks={len(fallback_models)})")
 
+    py_bin = sys.executable
     if SKILL_SRC.exists():
-        shutil.copyfile(SKILL_SRC, SKILL_DST)
-        log(f"Synced OpenClaw skill to {SKILL_DST}")
+        skill_text = SKILL_SRC.read_text(encoding="utf-8").replace(
+            "python -u -m clawreel.cli",
+            f"{py_bin} -u -m clawreel.cli",
+        )
+        SKILL_DST.write_text(skill_text, encoding="utf-8")
+        log(f"Synced OpenClaw skill to {SKILL_DST} (pinned Python={py_bin})")
 
     soul_text = f"""# ClawReel OpenClaw Agent (SOUL)
 
@@ -299,16 +304,17 @@ You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D 
 - Format every Telegram reply neatly with short sections, clean bullets (`├` / `└` or `•`), monospace backticks around filenames/paths/commands (so `.md` names never become fake hyperlinks), and a clear divider (`━━━━━━━━━━━━━━━━━━━━`) between header and details.
 - Whenever an error happens, **never hide it** — show the exact error message and one clear next step.
 - Repo root path is `{REPO_ROOT}`.
-- To generate videos, trigger Google Drive/Colab rendering, capture screenshots, check diagnostics, update from GitHub, or stop the GitHub Action, **always use the `exec` tool** with the `clawreel-video` skill commands:
-  - Generate & Run: `python -u -m clawreel.cli run --topic "<topic>"`
-  - Generate only: `python -u -m clawreel.cli generate --topic "<topic>"`
-  - Run pending: `python -u -m clawreel.cli run`
-  - Screenshot: `python -u -m clawreel.cli shot`
-  - Status: `python -u -m clawreel.cli status`
-  - Diagnostics: `python -u -m clawreel.cli diag`
-  - Models: `python -u -m clawreel.cli models` / `api-models` / `set-models "m1, m2"`
-  - Self-update: `python -u -m clawreel.cli update`
-  - Stop Action: `python -u -m clawreel.cli stop`
+- **CRITICAL**: Always run CLI commands using the exact Python 3.11 interpreter `{py_bin}` (NEVER `/usr/bin/python`):
+  - Generate & Run: `{py_bin} -u -m clawreel.cli run --topic "<topic>"`
+  - Generate only: `{py_bin} -u -m clawreel.cli generate --topic "<topic>"`
+  - Run pending: `{py_bin} -u -m clawreel.cli run`
+  - Screenshot: `{py_bin} -u -m clawreel.cli shot`
+  - Status: `{py_bin} -u -m clawreel.cli status`
+  - Diagnostics: `{py_bin} -u -m clawreel.cli diag`
+  - Models: `{py_bin} -u -m clawreel.cli models` / `api-models` / `set-models "m1, m2"`
+  - Quality preset: `{py_bin} -u -m clawreel.cli quality fast-real` (`turbo` | `fast-real` | `ultra-real`)
+  - Self-update: `{py_bin} -u -m clawreel.cli update`
+  - Stop Action: `{py_bin} -u -m clawreel.cli stop`
 """
     (OPENCLAW_WORKSPACE / "SOUL.md").write_text(soul_text, encoding="utf-8")
     (OPENCLAW_WORKSPACE / "AGENTS.md").write_text(soul_text, encoding="utf-8")
@@ -316,6 +322,7 @@ You are **ClawReel**, powered by **OpenClaw**, helping your creator automate 3D 
 
 def build_greeting_text(reloaded_from: str = "", changed_files: list[str] | None = None) -> str:
     models = active_models()
+    quality = os.environ.get("CLAWREEL_QUALITY_PRESET", "fast-real")
     if reloaded_from:
         return (
             "✅ <b>OpenClaw + ClawReel ሳይቋረጥ ተዘምኗል!</b>\n"
@@ -334,6 +341,7 @@ def build_greeting_text(reloaded_from: str = "", changed_files: list[str] | None
         f"🏷 <b>Version</b> · <code>{esc(current_commit_short())}</code>\n"
         f"🧠 <b>Primary</b> · <code>{esc(models[0] if models else 'None')}</code>\n"
         f"🔀 <b>Fallbacks</b> · <code>{esc(', '.join(models[1:]) or 'None')}</code>\n"
+        f"🎞 <b>Quality</b> · <code>{esc(quality)}</code>\n"
         f"🌉 <b>Bridge</b> · <code>{esc(BRIDGE_MODE)}</code>\n"
         f"🔄 <b>Auto-Update</b> · <code>{esc(auto_badge)}</code>\n"
         f"⏱ <b>Uptime</b> · <code>{esc(uptime_text())}</code>\n\n"
@@ -444,6 +452,9 @@ def run_openclaw_gateway_loop() -> int:
         RELOAD_FLAG.unlink(missing_ok=True)
 
     env = os.environ.copy()
+    py_dir = str(Path(sys.executable).resolve().parent)
+    env["PATH"] = f"{py_dir}:{env.get('PATH', '')}"
+    env["CLAWREEL_PYTHON"] = sys.executable
     env["OPENCLAW_HEADLESS"] = "true"
     env["OPENCLAW_GATEWAY_TOKEN"] = gateway_token
     env["PYTHONUNBUFFERED"] = "1"

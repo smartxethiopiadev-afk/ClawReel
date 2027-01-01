@@ -13,7 +13,7 @@ metadata:
 
 # ClawReel Video Automation Skill (OpenClaw)
 
-Use the `exec` tool to run the **ClawReel Python CLI** whenever the user asks to create a video, trigger rendering, check status, inspect errors, change Gemini models, update code from GitHub, or stop the GitHub Action.
+Use the `exec` tool to run the **ClawReel Python CLI** synchronously whenever the user asks to create a video, trigger rendering, check status, inspect errors, change Gemini models, update code from GitHub, or stop the GitHub Action. Each command finishes in ~10–45s and pushes live progress updates to Telegram automatically.
 
 Always reply to the user in friendly **Amharic** (keep commands, model IDs, file paths, and exact error messages clear in English).
 
@@ -50,7 +50,13 @@ python -u -m clawreel.cli status
 python -u -m clawreel.cli diag
 ```
 
-### 7. Manage Gemini model fallback queue
+### 7. Set Speed & Realism Quality Preset (`turbo`, `fast-real`, `ultra-real`)
+```bash
+python -u -m clawreel.cli quality
+python -u -m clawreel.cli quality fast-real
+```
+
+### 8. Manage Gemini model fallback queue
 ```bash
 python -u -m clawreel.cli models
 python -u -m clawreel.cli api-models

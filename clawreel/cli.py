@@ -18,7 +18,7 @@ from pathlib import Path
 import requests
 
 from clawreel.colab_cookie_bridge import open_colab_with_cookies
-from clawreel.director import generate_package, list_live_api_models
+from clawreel.director import QUALITY_PRESETS, generate_package, list_live_api_models
 from clawreel.drive_queue import DriveQueue
 from clawreel.model_router import ModelRouter
 
@@ -66,6 +66,26 @@ def record_error(err: BaseException, where: str) -> str:
     print(f"ERROR: {msg}", file=sys.stderr)
     traceback.print_exc(file=sys.stderr)
     return msg
+
+
+def send_telegram_text(text: str) -> bool:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return False
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": text[:3900],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+        return resp.ok
+    except Exception as exc:
+        print(f"Warning: could not send Telegram text: {exc}", file=sys.stderr)
+        return False
 
 
 def send_telegram_photo(photo_path: str, caption: str) -> bool:
@@ -161,6 +181,20 @@ def cmd_set_models(args: argparse.Namespace) -> int:
         return 1
 
 
+def cmd_quality(args: argparse.Namespace) -> int:
+    st = load_state()
+    if args.preset:
+        preset = args.preset.strip().lower()
+        if preset not in QUALITY_PRESETS:
+            print(f"ERROR: Invalid preset '{preset}'. Choose one of: {', '.join(QUALITY_PRESETS)}", file=sys.stderr)
+            return 1
+        st["quality_preset"] = preset
+        save_state(st)
+    current = st.get("quality_preset", os.environ.get("CLAWREEL_QUALITY_PRESET", "fast-real"))
+    print(json.dumps({"activePreset": current, "available": QUALITY_PRESETS}, indent=2))
+    return 0
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     topic = args.topic.strip()
     if not topic:
@@ -168,34 +202,46 @@ def cmd_generate(args: argparse.Namespace) -> int:
         return 1
     st = load_state()
     router = get_router(st)
+    preset = getattr(args, "quality", "") or st.get("quality_preset")
     notes: list[str] = []
 
     def on_fallback(failed: str, nxt: str, err: str) -> None:
         notes.append(f"Rotated: {failed} failed ({err[:90]}) -> trying {nxt}")
 
     try:
-        pkg = generate_package(topic, router, on_fallback=on_fallback)
+        pkg = generate_package(topic, router, on_fallback=on_fallback, quality_preset=preset or None)
         st["pending_package"] = pkg
         st["models"] = router.models
         st["active_index"] = router.active_index
+        st["quality_preset"] = pkg.get("qualityPreset", "fast-real")
         st["last_error"] = ""
         save_state(st)
         if notes:
             print("\n".join(notes))
+        ep = pkg.get("editPlan", {})
+        send_telegram_text(
+            "⚡ <b>1/2 · Script & Blender 4.2 ኮድ ተዘጋጅቷል!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🎬 <b>{pkg.get('title', topic)}</b>\n"
+            f"🧠 Model · <code>{pkg.get('modelUsed')}</code> | 🎞 <code>{pkg.get('qualityPreset')}</code>\n"
+            f"📐 <code>{ep.get('resolution', '1080x1920')} @ {ep.get('fps', 24)}fps</code>"
+        )
         print(json.dumps({
             "ok": True,
             "title": pkg.get("title"),
             "modelUsed": pkg.get("modelUsed"),
+            "qualityPreset": pkg.get("qualityPreset"),
             "scenes": len(pkg.get("scenes", [])),
             "estimatedRenderMinutes": pkg.get("estimatedRenderMinutes"),
-            "resolution": pkg.get("editPlan", {}).get("resolution"),
-            "fps": pkg.get("editPlan", {}).get("fps"),
-            "aspectRatio": pkg.get("editPlan", {}).get("aspectRatio"),
+            "resolution": ep.get("resolution"),
+            "fps": ep.get("fps"),
+            "aspectRatio": ep.get("aspectRatio"),
             "nextStep": "Run `python -u -m clawreel.cli run` to enqueue and launch Colab rendering.",
         }, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
-        record_error(exc, "generate")
+        err = record_error(exc, "generate")
+        send_telegram_text(f"❌ <b>Generation Error</b>\n<pre>{err[:1200]}</pre>")
         return 1
 
 
@@ -203,7 +249,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     st = load_state()
     pkg = st.get("pending_package")
     if args.topic:
-        # Convenience: allow OpenClaw to generate AND run in one single command!
+        # Convenience: allow OpenClaw to generate AND run in one single fast command
         gen_rc = cmd_generate(args)
         if gen_rc != 0:
             return gen_rc
@@ -223,10 +269,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         result["jobId"] = job_id
         result["driveQueued"] = True
         print(f"Enqueued job {job_id} into Google Drive (clawreel_jobs/).")
+        send_telegram_text(
+            "📤 <b>2/2 · ወደ Google Colab ተልኳል!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 Job · <code>{job_id}</code>\n"
+            f"🎬 <b>{pkg.get('title', '')}</b>\n"
+            "🖥️ Colab T4 GPU በ 5 ሰከንድ ውስጥ አንብቦ render ይጀምራል።\n"
+            "💡 <i>ሁኔታውን ለማየት «status» ብለህ ጻፍ!</i>"
+        )
     except Exception as exc:
         err = record_error(exc, "drive-enqueue")
         result["driveQueued"] = False
         result["driveError"] = err
+        send_telegram_text(f"⚠️ <b>Drive Queue Error</b>\n<pre>{err[:1400]}</pre>")
 
     if BRIDGE_MODE in ("hybrid", "playwright"):
         try:
@@ -241,7 +296,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             result["ok"] = bool(result.get("driveQueued"))
     else:
         result["ok"] = bool(result.get("driveQueued"))
-        result["note"] = "Drive Queue mode active: open clawreel_master_render.ipynb in Colab and tap Run all once."
+        result["note"] = "Fast drive-queue active: Colab T4 GPU picks up the job automatically within 5s."
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["ok"] else 1
@@ -323,12 +378,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("models", help="Comma-separated model IDs")
     p_set.set_defaults(func=cmd_set_models)
 
+    p_qual = sub.add_parser("quality", help="View or set render speed/realism preset (turbo, fast-real, ultra-real)")
+    p_qual.add_argument("preset", nargs="?", default="", help="Preset name")
+    p_qual.set_defaults(func=cmd_quality)
+
     p_gen = sub.add_parser("generate", help="Generate Script + Blender bpy + Edit Plan")
     p_gen.add_argument("--topic", required=True, help="Video topic")
+    p_gen.add_argument("--quality", default="", help="Optional preset: turbo, fast-real, ultra-real")
     p_gen.set_defaults(func=cmd_generate)
 
     p_run = sub.add_parser("run", help="Enqueue job to Drive and trigger Colab via Playwright cookie bridge")
     p_run.add_argument("--topic", default="", help="Optional topic to generate before running")
+    p_run.add_argument("--quality", default="", help="Optional preset: turbo, fast-real, ultra-real")
     p_run.set_defaults(func=cmd_run)
 
     sub.add_parser("shot", help="Capture live Colab screenshot and send to Telegram").set_defaults(func=cmd_shot)
