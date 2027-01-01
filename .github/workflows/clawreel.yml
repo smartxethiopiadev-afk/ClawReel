@@ -16,7 +16,7 @@ on:
         options:
           - hybrid
           - playwright
-          - drive-queue
+          - zero-drive-only
       quality_preset:
         description: "Speed vs Photorealism preset"
         required: true
@@ -107,7 +107,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
 
     steps:
-      - name: Checkout ClawReel + OpenClaw repository
+      - name: Checkout ClawReel repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -136,8 +136,8 @@ jobs:
           npm install -g openclaw
           openclaw --version
 
-      - name: Install Playwright Chromium for Colab Cookie Bridge
-        if: ${{ github.event.inputs.bridge_mode != 'drive-queue' }}
+      - name: Install Playwright Chromium for AI Studio & Colab Cookies
+        if: ${{ github.event.inputs.bridge_mode != 'zero-drive-only' || env.AISTUDIO_COOKIES_JSON != '' || env.COLAB_COOKIES_JSON != '' }}
         run: playwright install chromium --with-deps
 
       - name: Prepare cookies.json from raw JSON GitHub Secret
@@ -153,11 +153,11 @@ jobs:
           LAST_CODE=0
           CRASH_COUNT=0
 
-          ENTRY="clawreel.openclaw_boot"
-          if [ "$CLAWREEL_AGENT_RUNTIME" = "python-fallback" ]; then
-            ENTRY="clawreel.bot"
+          ENTRY="clawreel.bot"
+          if [ "$CLAWREEL_AGENT_RUNTIME" = "openclaw" ]; then
+            ENTRY="clawreel.openclaw_boot"
           fi
-          echo "[Supervisor] Starting runtime=$CLAWREEL_AGENT_RUNTIME entry=$ENTRY"
+          echo "[Supervisor] Starting runtime=${CLAWREEL_AGENT_RUNTIME:-python-fallback} entry=$ENTRY"
 
           while true; do
             python -u -m "$ENTRY"
