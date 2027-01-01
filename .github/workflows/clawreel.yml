@@ -100,6 +100,8 @@ jobs:
 
       - name: Run ClawReel with zero-downtime hot auto-update loop
         id: bot
+        env:
+          PYTHONUNBUFFERED: "1"
         run: |
           set +e
           export CLAWREEL_ACTION_START_EPOCH=$(date +%s)
@@ -107,7 +109,7 @@ jobs:
           CRASH_COUNT=0
 
           while true; do
-            python -m clawreel.bot
+            python -u -m clawreel.bot
             CODE=$?
             LAST_CODE=$CODE
             echo "[Supervisor] clawreel.bot exited with code=$CODE"
@@ -117,6 +119,14 @@ jobs:
               echo "stopped_by_user=true" >> "$GITHUB_OUTPUT"
               echo "exit_code=0" >> "$GITHUB_OUTPUT"
               break
+            fi
+
+            # Fatal config error (e.g. missing/invalid TELEGRAM_BOT_TOKEN) — fail fast with clear log
+            if [ "$CODE" -eq 78 ]; then
+              echo "[Supervisor] Fatal configuration error — check logs above and fix GitHub Secrets."
+              echo "stopped_by_user=false" >> "$GITHUB_OUTPUT"
+              echo "exit_code=78" >> "$GITHUB_OUTPUT"
+              exit 78
             fi
 
             # Hot self-update from GitHub — restart instantly in <1s without losing state!
