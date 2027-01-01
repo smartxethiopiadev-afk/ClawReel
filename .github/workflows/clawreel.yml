@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: true
+      auto_update:
+        description: "Hot self-update on new GitHub pushes without stopping"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -47,6 +52,9 @@ jobs:
       CLAWREEL_MODEL_NAMES: ${{ github.event.inputs.model_names }}
       CLAWREEL_BRIDGE_MODE: ${{ github.event.inputs.bridge_mode }}
       CLAWREEL_AUTO_RESTART: ${{ github.event.inputs.auto_restart }}
+      CLAWREEL_AUTO_UPDATE: ${{ github.event.inputs.auto_update }}
+      CLAWREEL_UPDATE_CHECK_SEC: "30"
+      CLAWREEL_GIT_BRANCH: ${{ github.ref_name }}
       CLAWREEL_RENDER_ENGINE: "EEVEE"
       CLAWREEL_ASPECT_RATIO: "9:16"
       CLAWREEL_FPS: "30"
@@ -65,6 +73,9 @@ jobs:
     steps:
       - name: Checkout ClawReel Python repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -87,18 +98,53 @@ jobs:
           echo "$COLAB_COOKIES_B64" | base64 -d > cookies.json
           echo "cookies.json ready (gitignored)."
 
-      - name: Run ClawReel Telegram Control Bot (stays live until /stop)
+      - name: Run ClawReel with zero-downtime hot auto-update loop
         id: bot
         run: |
           set +e
-          python -m clawreel.bot
-          CODE=$?
-          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
-          if [ -f .clawreel_stop ]; then
-            echo "stopped_by_user=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "stopped_by_user=false" >> "$GITHUB_OUTPUT"
-          fi
+          export CLAWREEL_ACTION_START_EPOCH=$(date +%s)
+          LAST_CODE=0
+          CRASH_COUNT=0
+
+          while true; do
+            python -m clawreel.bot
+            CODE=$?
+            LAST_CODE=$CODE
+            echo "[Supervisor] clawreel.bot exited with code=$CODE"
+
+            # User sent /stop on Telegram
+            if [ -f .clawreel_stop ] || [ "$CODE" -eq 0 ]; then
+              echo "stopped_by_user=true" >> "$GITHUB_OUTPUT"
+              echo "exit_code=0" >> "$GITHUB_OUTPUT"
+              break
+            fi
+
+            # Hot self-update from GitHub — restart instantly in <1s without losing state!
+            if [ "$CODE" -eq 75 ]; then
+              echo "[Supervisor] New GitHub changes applied — hot reloading immediately..."
+              CRASH_COUNT=0
+              sleep 1
+              continue
+            fi
+
+            # Reached 340m GitHub Actions window — hand off to fresh workflow run
+            if [ "$CODE" -eq 42 ]; then
+              echo "stopped_by_user=false" >> "$GITHUB_OUTPUT"
+              echo "exit_code=42" >> "$GITHUB_OUTPUT"
+              break
+            fi
+
+            # Unexpected error — retry automatically up to 10 consecutive times
+            CRASH_COUNT=$((CRASH_COUNT + 1))
+            if [ "$CRASH_COUNT" -ge 10 ]; then
+              echo "[Supervisor] Too many consecutive errors ($CRASH_COUNT) — exiting."
+              echo "stopped_by_user=false" >> "$GITHUB_OUTPUT"
+              echo "exit_code=$LAST_CODE" >> "$GITHUB_OUTPUT"
+              exit "$LAST_CODE"
+            fi
+            echo "[Supervisor] Retrying in 5s (attempt $CRASH_COUNT/10)..."
+            sleep 5
+          done
           exit 0
 
       - name: Auto-relaunch workflow if not stopped by user
@@ -114,8 +160,9 @@ jobs:
           gh workflow run clawreel.yml \
             -f model_names="$CLAWREEL_MODEL_NAMES" \
             -f bridge_mode="$CLAWREEL_BRIDGE_MODE" \
-            -f auto_restart="true"
+            -f auto_restart="true" \
+            -f auto_update="$CLAWREEL_AUTO_UPDATE"
 
       - name: Cleanup local secret files
         if: always()
-        run: rm -f cookies.json .clawreel_stop
+        run: rm -f cookies.json .clawreel_stop clawreel_state.json
