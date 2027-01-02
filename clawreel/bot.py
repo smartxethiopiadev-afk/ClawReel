@@ -913,7 +913,10 @@ def _detect_intent(text: str) -> str:
     low = text.lower().strip()
     if YOUTUBE_URL_RE.search(text):
         return "clip"
-    if any(k in low for k in ("run all", "runall", "colab ክፈት", "open colab")):
+    if any(k in low for k in (
+        "run all", "runall", "cloud run", "colab run", "colob run",
+        "run colab", "run cloud", "colab ክፈት", "open colab", "ክላውድ ራን",
+    )):
         return "runall"
     if any(k in low for k in ("new chat", "አዲስ chat", "አዲስ ቻት")):
         return "newchat"
@@ -1098,6 +1101,8 @@ async def main() -> None:
         ("set_models", cmd_set_models),
         ("run", cmd_run),
         ("runall", cmd_runall),
+        ("colab_run", cmd_runall),
+        ("cloud_run", cmd_runall),
         ("shot", cmd_shot),
         ("update", cmd_update),
         ("status", cmd_status),
